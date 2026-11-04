@@ -32,6 +32,15 @@ class Settings(BaseSettings):
     llm_proxy: str = ""
     llm_timeout_seconds: float = Field(default=90, ge=1, le=180)
     parse_budget_seconds: float = Field(default=300, ge=1, le=600)
+    agent_timeout_seconds: float = Field(default=120, ge=1, le=300)
+    agent_max_tool_calls: int = Field(default=4, ge=1, le=10)
+    boss_timeout_seconds: float = Field(default=30, ge=5, le=90)
+    boss_cache_seconds: int = Field(default=300, ge=0, le=3600)
+    boss_browser_channel: str = "msedge"
+    boss_storage_state_path: str = "data/boss/storage_state.json"
+    boss_collector: Literal["drission", "playwright"] = "drission"
+    boss_profile_path: str = "data/boss/browser_profile"
+    boss_browser_executable: str = ""
     max_file_mb: int = Field(default=5, ge=1, le=20)
     max_pdf_pages: int = Field(default=5, ge=1, le=10)
     max_image_pixels: int = Field(default=12_000_000, ge=1000, le=25_000_000)

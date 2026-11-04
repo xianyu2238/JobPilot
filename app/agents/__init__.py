@@ -1,1 +1,1 @@
-"""Reserved for LangGraph state, graph nodes, tool wrappers, and prompts."""
+"""LangGraph assistant state, guarded graph, prompts and resume-reading tool."""

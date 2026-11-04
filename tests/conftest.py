@@ -78,9 +78,11 @@ def fake_completion(request: httpx.Request) -> httpx.Response:
 
 
 @pytest.fixture
-def settings():
+def settings(tmp_path):
     return Settings(_env_file=None, environment="test", llm_base_url="https://model.example/v1",
-                    llm_api_key="fake-test-key", llm_model="test-text", vision_model="test-vision")
+                    llm_api_key="fake-test-key", llm_model="test-text", vision_model="test-vision",
+                    boss_storage_state_path=str(tmp_path / "boss_state.json"),
+                    boss_profile_path=str(tmp_path / "boss_profile"))
 
 
 @pytest.fixture

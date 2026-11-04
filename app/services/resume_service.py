@@ -139,7 +139,7 @@ class ResumeService:
         for item in edited.skills:
             unchanged = next((previous for previous in record.response.parsed_data.skills if previous.name == item.name and previous.level == item.level and previous.description == item.description), None)
             parsed.skills.append(unchanged.model_copy(deep=True) if unchanged else Skill(**item.model_dump(), origin="user"))
-        note = "当前版本含用户保存的修改；修改项不是原文件自动识别证据，请确认后再分析。"
+        note = "当前版本含用户保存的修改；修改项不是原文件自动识别证据，请核对内容准确性。"
         parsed.warnings = list(dict.fromkeys(parsed.warnings + [note]))
         response = record.response.model_copy(deep=True)
         response.parsed_data = parsed

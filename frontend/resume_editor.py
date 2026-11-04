@@ -11,9 +11,6 @@ import frontend.api_client as api
 def mark_dirty():
     st.session_state.pop("generated_resume", None)
     st.session_state.editor_dirty = True
-    st.session_state.confirmed = False
-    st.session_state.result = None
-    st.session_state.confirm_checkbox = False
 
 
 def editable_payload(parsed):
@@ -114,9 +111,8 @@ def render_editor(base, resume, show_error):
                         for item in draft["skills"] if item["name"].strip() or item["description"].strip()]
     st.divider()
     if state.editor_dirty:
-        st.warning("有未保存的修改。保存后请重新确认，再开始分析。")
-    save, cancel = st.columns(2)
-    with save:
+        st.warning("有未保存的修改，点击保存后助手才会使用这些新内容。")
+    with st.container():
         if st.button("保存修改", type="primary", disabled=not state.editor_dirty, width="stretch"):
             invalid = any(not item["title"] or not item["description"] for field in ("education", "experiences", "projects") for item in values[field])
             if len(values["skills"]) > 80:
@@ -127,14 +123,8 @@ def render_editor(base, resume, show_error):
                 try:
                     state.resume = api.request(base, "PUT", f"/api/resumes/{resume['resume_id']}",
                                                json={"expected_revision": resume["revision"], "parsed_data": values})
-                    state.confirmed, state.editor_dirty, state.result = False, False, None
-                    state.confirm_checkbox = False
-                    state.flash_message = "修改已保存，请重新核对确认。"
+                    state.editor_dirty = False
+                    state.flash_message = "修改已保存，助手将使用最新版本。"
                     st.rerun()
                 except api.APIError as exc:
                     show_error(exc)
-    with cancel:
-        if st.button("放弃未保存修改", disabled=not state.editor_dirty, width="stretch"):
-            state.editor_generation = generation + 1
-            state.editor_dirty = False
-            st.rerun()

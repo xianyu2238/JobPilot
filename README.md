@@ -1,8 +1,16 @@
 # JobPilot
 
+## Agent 助手聊天页
+
+启动 Streamlit 后，侧边栏提供「个人信息」和「Agent 助手」。「个人信息」负责上传、识别、编辑与保存；识别成功会自动保存首个结构化版本，后续修改手动保存，不再需要确认勾选。目标岗位输入、修改建议与学习计划已移到助手对话中。
+
+LangGraph 已提供四个工具：`read_resume`、`search_boss_jobs`、`suggest_resume_changes`、`create_learning_plan`。可以问“总结我的项目经历”“针对Python后端岗位给我简历修改建议”，或搜索岗位后问“根据第二个岗位制定学习计划”。支持粘贴真实JD、引用岗位卡片或仅按岗位名称生成标明来源的通用建议。结果在对话中展示，不自动改写个人信息。具体使用见 [个人信息与建议工具](docs/个人信息与建议工具.md)、[Agent 助手](docs/Agent助手使用说明.md) 和 [BOSS 岗位查询](docs/BOSS岗位查询使用说明.md)。
+
+BOSS 默认参考 JobOS 的 DrissionPage 方式：复用专用浏览器配置，监听页面自然搜索返回的职位 JSON。2026-11-04 已实测取得 3 条上海 Python 后端全职岗位、3 条杭州后端实习岗位，并验证真实模型返回招聘卡片。首次可运行 `.\.venv\Scripts\python.exe scripts/boss_browser.py login` 完成登录/验证；旧 Playwright 会话中的 BOSS Cookie 会一次性迁移到专用配置。验证失败仍如实报错。
+
 轻量级 AI 求职助手，面向 Python 后端与 AI Agent 实习作品开发。
 
-已实现阶段 1 的基础代码：PDF/PNG/JPG/JPEG 本地识别、五类简历信息整理与编辑保存、用户粘贴 JD 后直接分析、简历修改与学习建议，以及带侧边栏的 Streamlit 页面。真实模型和图片识别效果需配置后验收，Agent 与数据库尚未接入。启动、模型配置及新增文件说明见 [阶段 1 使用说明](docs/阶段1使用说明.md)，功能要求见 [阶段 1 计划](项目开发进度计划/阶段1.md)。
+当前支持 PDF/PNG/JPG/JPEG 本地识别、五类个人信息整理和保存、Agent 岗位搜索、简历修改建议及学习计划，以及通用 HTML 简历制作。资料和会话仍使用内存存储，后端重启后失效；数据库尚未接入。早期阶段的运行记录见 [阶段 1 使用说明](docs/阶段1使用说明.md)，当前页面流程以 [个人信息与建议工具](docs/个人信息与建议工具.md) 为准。
 
 ## 本地启动（Windows PowerShell）
 
@@ -63,7 +71,7 @@ Copy-Item .env.example .env
 | `app/core/` | 配置、日志、模型客户端、业务错误与技能别名 |
 | `app/schemas/` | 健康检查、简历、JD 分析输入、原文证据和建议的数据结构 |
 | `app/services/` | PDF/PNG/JPG/JPEG 内容提取、简历结构化、直接对照 JD 给出建议 |
-| `app/agents/` | Agent 预留目录，后续放 State、状态图、工具和提示词 |
+| `app/agents/` | Agent State、LangGraph 图、简历读取工具和提示词 |
 | `app/models/` | 数据库模型预留目录，阶段 3 放 SQLAlchemy 模型 |
 | `tests/` | 健康检查、配置、业务接口、解析、匹配和页面交互测试 |
 | `app/prompts/` | 简历抽取提示词 |
@@ -81,7 +89,7 @@ Copy-Item .env.example .env
 | `pyproject.toml` | pytest 测试目录及导入路径配置 |
 | `.gitignore` | 排除虚拟环境、个人配置、PDF、上传数据、缓存等 |
 
-每个 Python 包的 `__init__.py` 用于标记包并说明用途。`agents/` 和 `models/` 仍为后续阶段预留目录。测试后出现的 `__pycache__/`、`.pytest_cache/` 属于可重新生成的缓存。
+每个 Python 包的 `__init__.py` 用于标记包并说明用途。`models/` 仍为数据库阶段预留目录。测试后出现的 `__pycache__/`、`.pytest_cache/` 属于可重新生成的缓存。
 
 ## Git 与发布到 GitHub
 

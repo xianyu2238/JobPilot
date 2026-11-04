@@ -31,8 +31,7 @@ def test_complete_flow(client, filename, data, method):
     assert structured.status_code == 200, structured.text
     assert structured.json()["parse_status"] == "structured"
     payload = {"resume_id": resume_id, "jd_text": JD}
-    assert client.post("/api/jobs/match", json=payload).json()["code"] == "RESUME_NOT_CONFIRMED"
-    assert client.post(f"/api/resumes/{resume_id}/confirm", json={"confirmed": True}).json()["confirmed"]
+    assert structured.json()["confirmed"] is False  # saving is sufficient; no manual confirmation
     analysis = client.post("/api/jobs/match", json=payload)
     assert analysis.status_code == 200, analysis.text
     result = analysis.json()
@@ -40,7 +39,7 @@ def test_complete_flow(client, filename, data, method):
     assert {item["topic"] for item in result["learning_suggestions"]} == {"Redis"}
     assert "%" not in result["overview"]
     client.post(f"/api/resumes/{resume_id}/confirm", json={"confirmed": False})
-    assert client.post("/api/jobs/match", json=payload).status_code == 409
+    assert client.post("/api/jobs/match", json=payload).status_code == 200
     assert client.delete(f"/api/resumes/{resume_id}").status_code == 204
     assert client.get(f"/api/resumes/{resume_id}").status_code == 404
 

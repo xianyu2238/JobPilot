@@ -27,10 +27,9 @@ def editable(resume):
     }
 
 
-def test_saved_edits_change_analysis_and_require_confirmation(client, application, settings):
+def test_saved_edits_are_immediately_available_to_analysis(client, application, settings):
     resume = structured_resume(client)
     key = resume["resume_id"]
-    client.post(f"/api/resumes/{key}/confirm", json={"confirmed": True, "expected_revision": resume["revision"]})
     data = editable(resume)
     data["personal_info"]["name"] = "Corrected name"
     data["projects"][0]["description"] = "User corrected project description"
@@ -45,9 +44,7 @@ def test_saved_edits_change_analysis_and_require_confirmation(client, applicatio
     assert updated["parsed_data"]["projects"][0]["evidence"] == []
     assert updated["parsed_data"]["skills"][0]["origin"] == "extracted"
     assert updated["parsed_data"]["skills"][-1]["origin"] == "user"
-    assert client.post("/api/jobs/match", json={"resume_id": key, "jd_text": JD}).status_code == 409
-    assert client.post(f"/api/resumes/{key}/confirm", json={"confirmed": True, "expected_revision": resume["revision"]}).status_code == 409
-    assert client.post(f"/api/resumes/{key}/confirm", json={"confirmed": True, "expected_revision": updated["revision"]}).status_code == 200
+    assert client.post("/api/jobs/match", json={"resume_id": key, "jd_text": JD}).status_code == 200
 
     calls = []
     def handler(request):

@@ -5,6 +5,200 @@ from pathlib import Path
 from streamlit.testing.v1 import AppTest
 
 
+def test_agent_chat_navigation_messages_and_reset(monkeypatch):
+    import frontend.api_client as api
+
+    calls = []
+    def agent_request(base, method, path, **kwargs):
+        calls.append((method, path, kwargs))
+        if method == "DELETE":
+            return None
+        return {"session_id": "chat_test", "answer": "可以先看岗位的必须条件。", "tool_steps": []}
+
+    monkeypatch.setattr(api, "request", agent_request)
+    import frontend.agent_chat as chat
+    monkeypatch.setattr(chat, "request", agent_request)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.button(key="nav_agent").click().run()
+    assert not page.exception
+    assert any(title.value == "Agent 助手" for title in page.title)
+    page.chat_input[0].set_value("帮我分析岗位要求").run()
+    assert not page.exception
+    assert len(page.chat_message) == 2
+    assert calls[0][2]["json"] == {
+        "message": "帮我分析岗位要求", "jd_text": "",
+    }
+    page.button(key="nav_workspace").click().run()
+    assert any(title.value == "个人信息" for title in page.title)
+    page.button(key="nav_agent").click().run()
+    assert len(page.chat_message) == 2
+    page.button(key="agent_new_chat").click().run()
+    assert not page.exception
+    assert not page.chat_message
+    assert "agent_pending_request" not in page.session_state
+    assert calls[-1][0] == "DELETE"
+
+
+def test_agent_navigation_preserves_resume_and_unsaved_editor(monkeypatch, client):
+    import frontend.api_client as api
+    from conftest import pdf_bytes
+
+    def through_backend(base, method, path, **kwargs):
+        response = client.request(method, path, **kwargs)
+        if response.is_error:
+            body = response.json()
+            raise api.APIError(body["message"], body["code"], body["request_id"])
+        return None if response.status_code == 204 else response.json()
+
+    monkeypatch.setattr(api, "request", through_backend)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.file_uploader[0].upload("resume.pdf", pdf_bytes(), "application/pdf").run()
+    next(button for button in page.button if button.label == "识别简历").click().run()
+    resume_id = page.session_state["resume"]["resume_id"]
+    page.text_input[0].input("Unsaved candidate").run()
+    page.button(key="nav_agent").click().run()
+    page.button(key="nav_workspace").click().run()
+    assert not page.exception
+    assert page.session_state["resume"]["resume_id"] == resume_id
+    assert page.text_input[0].value == "Unsaved candidate"
+    assert page.session_state["editor_dirty"]
+    assert client.get(f"/api/resumes/{resume_id}").status_code == 200
+
+
+def test_agent_chat_reads_confirmed_resume_through_backend(monkeypatch, client, application):
+    import frontend.agent_chat as chat
+    from test_agent import add_resume, provider, tool_call
+
+    context = add_resume(application, confirmed=False)
+    def complete(body):
+        return {"content": "项目使用 Python 和 FastAPI。"} if body["messages"][-1]["role"] == "tool" else tool_call()
+    provider(application, complete)
+
+    def through_backend(base, method, path, **kwargs):
+        response = client.request(method, path, **kwargs)
+        if response.is_error:
+            body = response.json()
+            raise chat.APIError(body["message"], body["code"], body["request_id"])
+        return response.json()
+
+    monkeypatch.setattr(chat, "request", through_backend)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.session_state["resume"] = application.state.store.get(context["resume_id"], "resume").response.model_dump()
+    page.button(key="nav_agent").click().run()
+    page.chat_input[0].set_value("总结我的项目").run()
+    assert not page.exception
+    assert len(page.chat_message) == 2
+    assert any("FastAPI" in item.value for item in page.markdown)
+    assert any(item.label == "工具执行记录" for item in page.expander)
+    assert page.session_state["agent_session_id"].startswith("chat_")
+
+
+def test_agent_chat_failure_can_retry_without_duplicate_user_message(monkeypatch):
+    import frontend.agent_chat as chat
+
+    calls = []
+    def respond(base, method, path, **kwargs):
+        calls.append(kwargs["json"])
+        if len(calls) == 1:
+            raise chat.APIError("模型暂不可用", "LLM_UPSTREAM_ERROR", "request-test")
+        return {"session_id": "chat_retry", "answer": "你好", "tool_steps": []}
+
+    monkeypatch.setattr(chat, "request", respond)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.button(key="nav_agent").click().run()
+    page.chat_input[0].set_value("你好").run()
+    assert not page.exception
+    assert len(page.chat_message) == 1
+    assert any("模型暂不可用" in item.value for item in page.error)
+    page.run()
+    assert len(calls) == 1  # rerenders never automatically repeat requests
+    page.button(key="agent_retry").click().run()
+    assert not page.exception
+    assert len(page.chat_message) == 2
+    assert not page.error
+    assert len(calls) == 2
+
+
+def test_agent_job_cards_render_source_data_and_persist_without_refetch(monkeypatch):
+    import frontend.agent_chat as chat
+    from test_boss_jobs import sample_jobs
+
+    calls = []
+    cards = [job.model_dump(mode="json") for job in sample_jobs(3)]
+    def respond(base, method, path, **kwargs):
+        calls.append(path)
+        return {"session_id": "chat_jobs", "answer": "请查看三个岗位样本。", "tool_steps": [], "job_cards": cards}
+    monkeypatch.setattr(chat, "request", respond)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.button(key="nav_agent").click().run()
+    page.chat_input[0].set_value("上海 Python 后端全职薪资").run()
+    assert not page.exception
+    assert len(page.metric) == 3
+    assert all(metric.value == "15-25K·14薪" for metric in page.metric)
+    links = page.get("link_button")
+    assert len(links) == 3
+    assert all(link.proto.url.startswith("https://www.zhipin.com/job_detail/") for link in links)
+    page.button(key="nav_workspace").click().run()
+    page.button(key="nav_agent").click().run()
+    assert not page.exception and len(page.metric) == 3
+    assert len(calls) == 1
+
+
+def test_agent_access_failure_shows_connection_help_without_cards(monkeypatch):
+    import frontend.agent_chat as chat
+
+    def respond(*args, **kwargs):
+        return {"session_id": "chat_blocked", "answer": "请先完成安全验证。", "job_cards": [],
+                "tool_steps": [{"tool": "search_boss_jobs", "status": "error", "summary": "需要验证", "duration_ms": 10, "code": "BOSS_LOGIN_REQUIRED"}]}
+    monkeypatch.setattr(chat, "request", respond)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.button(key="nav_agent").click().run()
+    page.chat_input[0].set_value("上海后端全职").run()
+    assert not page.exception
+    assert not page.metric
+    assert any(item.label == "连接 BOSS直聘" for item in page.expander)
+    assert any("boss_browser.py login" in item.value for item in page.code)
+
+
+def test_profile_autosave_then_both_advice_tools_render_in_chat(monkeypatch, client, application):
+    import frontend.api_client as api
+    import frontend.agent_chat as chat
+    from conftest import JD, pdf_bytes
+    from test_advice_tools import advice_model, advice_agent
+
+    analysis_calls = advice_model(application)
+    advice_agent(application, ["suggest_resume_changes", "create_learning_plan"], {"jd_text": JD})
+    requests = []
+    def through_backend(base, method, path, **kwargs):
+        requests.append(path)
+        response = client.request(method, path, **kwargs)
+        if response.is_error:
+            body = response.json()
+            raise api.APIError(body["message"], body["code"], body["request_id"])
+        return None if response.status_code == 204 else response.json()
+
+    monkeypatch.setattr(api, "request", through_backend)
+    monkeypatch.setattr(chat, "request", through_backend)
+    page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
+    page.file_uploader[0].upload("resume.pdf", pdf_bytes(), "application/pdf").run()
+    next(button for button in page.button if button.label == "识别简历").click().run()
+    assert not page.exception
+    assert not page.checkbox
+    assert not any(path.endswith("/confirm") for path in requests)
+    page.button(key="nav_agent").click().run()
+    page.chat_input[0].set_value("针对以下JD给我简历修改建议和学习计划：" + JD).run()
+    assert not page.exception
+    assert len(analysis_calls) == 1
+    assert {heading.value for heading in page.subheader} >= {"简历修改建议", "学习计划"}
+    assert len(page.session_state["agent_messages"][-1]["advice_results"]) == 2
+    page.button(key="nav_workspace").click().run()
+    assert not page.exception
+    assert not any(heading.value in {"目标岗位", "简历修改建议", "学习计划"} for heading in page.subheader)
+    page.button(key="nav_agent").click().run()
+    assert not page.exception
+    assert len(analysis_calls) == 1
+
+
 def test_generate_html_link_uses_saved_form_and_invalidates(monkeypatch, client, application):
     import json
     import html
@@ -35,7 +229,7 @@ def test_generate_html_link_uses_saved_form_and_invalidates(monkeypatch, client,
     page=AppTest.from_file(Path(__file__).resolve().parents[1]/"frontend"/"streamlit_app.py").run()
     assert next(b for b in page.button if b.label=="使用 DeepSeek 制作简历").disabled
     page.file_uploader[0].upload("resume.pdf",pdf_bytes(),"application/pdf").run()
-    next(b for b in page.button if b.label=="解析简历").click().run()
+    next(b for b in page.button if b.label=="识别简历").click().run()
     page.text_input[0].input("HTML Edited Candidate").run()
     assert next(b for b in page.button if b.label=="使用 DeepSeek 制作简历").disabled
     next(b for b in page.button if b.label=="保存修改").click().run()
@@ -62,21 +256,22 @@ def test_initial_page_has_no_extraction_button_and_upload_failure(monkeypatch):
     monkeypatch.setattr(api, "request", unavailable)
     page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
     assert not page.exception
-    assert sum("待实现" in button.label for button in page.sidebar.button) == 5
+    assert sum("待实现" in button.label for button in page.sidebar.button) == 4
     assert not any(widget.key == "consent" for widget in page.checkbox)
-    assert {heading.value for heading in page.header} >= {"我的简历", "目标岗位"}
-    assert next(button for button in page.button if button.label == "开始分析").disabled
-    page.text_area(key=f"jd_{page.session_state['epoch']}").input("Python backend role").run()
+    assert any(title.value == "个人信息" for title in page.title)
+    assert not page.checkbox
+    assert not any(button.label in {"开始分析", "放弃未保存修改"} for button in page.button)
+    assert not any(area.label == "粘贴招聘 JD" for area in page.text_area)
     assert not calls
     assert not any(button.label == "提取岗位要求" for button in page.button)
     page.file_uploader[0].upload("resume.pdf", pdf_bytes(), "application/pdf").run()
-    next(button for button in page.button if button.label == "解析简历").click().run()
+    next(button for button in page.button if button.label == "识别简历").click().run()
     assert not page.exception
     assert any("后端未启动" in item.value for item in page.error)
     assert calls == ["/api/resumes"]
 
 
-def test_upload_confirm_analyze_and_invalidate(monkeypatch, client):
+def test_recognition_autosaves_profile_and_replacement_invalidates(monkeypatch, client):
     import frontend.api_client as api
     from conftest import JD, pdf_bytes
 
@@ -91,26 +286,20 @@ def test_upload_confirm_analyze_and_invalidate(monkeypatch, client):
     monkeypatch.setattr(api, "request", through_backend)
     page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
     page.file_uploader[0].upload("resume.pdf", pdf_bytes(), "application/pdf").run()
-    next(button for button in page.button if button.label == "解析简历").click().run()
+    next(button for button in page.button if button.label == "识别简历").click().run()
     assert not page.exception
     assert page.session_state["resume"] is not None
-    assert next(button for button in page.button if button.label == "开始分析").disabled
-    page.checkbox(key="confirm_checkbox").check().run()
-    assert page.session_state["confirmed"] is True
-    page.text_area(key=f"jd_{page.session_state['epoch']}").input(JD).run()
-    next(button for button in page.button if button.label == "开始分析").click().run()
-    assert not page.exception
-    assert page.session_state["result"]["resume_suggestions"]
-    page.text_area(key=f"jd_{page.session_state['epoch']}").input(JD + " New role text.").run()
-    assert page.session_state["result"] is None
-    assert not next(button for button in page.button if button.label == "开始分析").disabled
+    saved = page.session_state["resume"]
+    assert saved["parse_status"] == "structured"
+    assert client.get(f"/api/resumes/{saved['resume_id']}").json() == saved
+    assert not page.checkbox
+    assert client.post("/api/jobs/match", json={"resume_id": saved["resume_id"], "jd_text": JD}).status_code == 200
     page.file_uploader[0].clear().upload("updated.pdf", pdf_bytes(), "application/pdf").run()
     assert not page.exception
     assert page.session_state["resume"] is None
-    assert page.session_state["confirmed"] is False
 
 
-def test_edit_save_reconfirm_and_analyze_uses_saved_version(monkeypatch, client):
+def test_edit_save_immediately_uses_new_saved_version(monkeypatch, client):
     import frontend.api_client as api
     from conftest import JD, pdf_bytes
 
@@ -125,28 +314,26 @@ def test_edit_save_reconfirm_and_analyze_uses_saved_version(monkeypatch, client)
     monkeypatch.setattr(api, "request", through_backend)
     page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
     page.file_uploader[0].upload("resume.pdf", pdf_bytes(), "application/pdf").run()
-    next(button for button in page.button if button.label == "解析简历").click().run()
+    next(button for button in page.button if button.label == "识别简历").click().run()
     assert not page.exception
     assert {heading.value for heading in page.subheader} >= {"个人信息", "教育背景", "实习经历", "项目经历", "个人技能"}
     assert not any(tab.label in {"原文件与文本对照", "全部提取文本"} for tab in page.tabs)
     assert not any(widget.label == "查看页码" for widget in page.selectbox)
-    page.checkbox(key="confirm_checkbox").check().run()
     before = page.session_state["resume"]["revision"]
     page.text_input[0].input("Edited candidate").run()
     assert page.session_state["editor_dirty"]
-    assert page.checkbox(key="confirm_checkbox").disabled
-    assert next(button for button in page.button if button.label == "开始分析").disabled
+    assert not page.checkbox
+    assert not any(button.label == "放弃未保存修改" for button in page.button)
+    old = client.get(f"/api/resumes/{page.session_state['resume']['resume_id']}").json()
+    assert old["parsed_data"]["personal_info"]["name"] != "Edited candidate"
     next(button for button in page.button if button.label == "保存修改").click().run()
     assert not page.exception
     saved = page.session_state["resume"]
     assert saved["revision"] == before + 1
     assert saved["parsed_data"]["personal_info"]["name"] == "Edited candidate"
     assert not saved["confirmed"]
-    page.checkbox(key="confirm_checkbox").check().run()
-    page.text_area(key=f"jd_{page.session_state['epoch']}").input(JD).run()
-    next(button for button in page.button if button.label == "开始分析").click().run()
-    assert not page.exception
-    assert page.session_state["result"]
+    assert not page.checkbox
+    assert client.post("/api/jobs/match", json={"resume_id": saved["resume_id"], "jd_text": JD, "resume_revision": saved["revision"]}).status_code == 200
 
 
 def test_multiline_entries_survive_add_delete_and_save(monkeypatch, client):
@@ -163,12 +350,9 @@ def test_multiline_entries_survive_add_delete_and_save(monkeypatch, client):
         return response.content if response.headers.get("content-type", "").startswith("image/") else response.json()
     monkeypatch.setattr(api, "request", through_backend)
     page = AppTest.from_file(Path(__file__).resolve().parents[1] / "frontend" / "streamlit_app.py").run()
-    jd_key = f"jd_{page.session_state['epoch']}"
-    page.text_area(key=jd_key).input(JD).run()
     page.file_uploader[0].upload("resume.pdf", pdf_bytes(), "application/pdf").run()
-    next(button for button in page.button if button.label == "解析简历").click().run()
+    next(button for button in page.button if button.label == "识别简历").click().run()
     assert not page.exception
-    assert page.text_area(key=jd_key).value == JD
     first = page.session_state["editor_draft"]["projects"][0]["_uid"]
     first_field = next(widget for widget in page.text_area if widget.key.startswith("editor_projects_description_") and widget.key.endswith(first))
     first_field.input("First line\nSecond line").run()

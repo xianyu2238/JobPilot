@@ -1,0 +1,86 @@
+"""Two read-only advice tools reusing validated matching and current profile data."""
+
+import asyncio
+import json
+import logging
+
+from langchain_core.tools import tool
+
+from app.agents.tools import require_resume
+from app.core.errors import AppError
+from app.schemas.advice import AdviceInput, AdviceResult
+from app.schemas.jobs import JobCard
+from app.services.document_service import compact
+from app.services.match_service import MatchService
+from app.services.resume_service import hide_contacts
+
+logger = logging.getLogger("jobpilot.advice_tools")
+
+
+def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context, user_materials, deadline):
+    tasks = {}
+
+    def target(body):
+        choices = bool(body.jd_text) + (body.job_index is not None) + bool(body.target_role)
+        if choices > 1:
+            raise AppError(422, "ADVICE_TARGET_AMBIGUOUS", "请指定一个目标：粘贴的JD、岗位卡片序号或岗位名称。")
+        if body.job_index is not None:
+            cards = get_jobs()
+            if body.job_index > len(cards):
+                raise AppError(422, "ADVICE_JOB_NOT_FOUND", "该序号的岗位不存在，请先搜索岗位或提供岗位描述。")
+            card = JobCard.model_validate(cards[body.job_index - 1])
+            description = "\n".join([f"岗位：{card.title}", f"公司：{card.company}", f"地点：{card.location}",
+                                       f"经验：{card.experience}", f"学历：{card.education}", f"要求摘要：{card.requirements}"])
+            return description, card.title + " · " + card.company, "job_card", card.source_url
+        if body.target_role:
+            return "目标岗位方向：" + body.target_role, body.target_role, "role", None
+        description = body.jd_text or jd_context
+        if not description:
+            raise AppError(422, "ADVICE_TARGET_REQUIRED", "请提供岗位名称、粘贴JD，或指明搜索结果中的岗位序号。")
+        if body.jd_text and not any(compact(body.jd_text) in compact(hide_contacts(material)) for material in user_materials + [jd_context] if material):
+            raise AppError(422, "ADVICE_JD_NOT_PROVIDED", "未找到这份JD的用户原文，请粘贴真实岗位描述，或选择岗位卡片；仅有岗位名称时请按通用方向生成建议。")
+        return description, "用户提供的岗位描述", "jd", None
+
+    async def generate(kind, jd_text="", job_index=None, target_role=""):
+        try:
+            body = AdviceInput(jd_text=jd_text, job_index=job_index, target_role=target_role)
+            resume = require_resume(store, resume_id, revision)
+            description, label, basis, source_url = target(body)
+            key = (resume.revision, description, basis)
+            if key not in tasks:
+                tasks[key] = asyncio.create_task(asyncio.to_thread(
+                    MatchService(store, model).analyze, resume_id, description, resume.revision,
+                    deadline=deadline, general_role=basis == "role",
+                ))
+            analysis = await tasks[key]
+            require_resume(store, resume_id, resume.revision)
+            notes = list(analysis.warnings)
+            if basis == "role":
+                notes.append("仅按岗位名称生成通用方向建议，不代表某家企业的明确要求。")
+            elif basis == "job_card":
+                notes.append("分析依据为已采集的岗位卡片摘要，不代表完整JD。")
+            artifact = AdviceResult(
+                kind=kind, resume_id=resume_id, resume_revision=resume.revision, target=label, basis=basis,
+                overview=analysis.overview,
+                resume_suggestions=analysis.resume_suggestions if kind == "resume" else [],
+                learning_suggestions=analysis.learning_suggestions if kind == "learning" else [],
+                warnings=notes, source_url=source_url,
+            ).model_dump(mode="json")
+            return json.dumps({"ok": True, **artifact}, ensure_ascii=False), artifact
+        except AppError as exc:
+            return json.dumps({"ok": False, "code": exc.code, "message": exc.message}, ensure_ascii=False), None
+        except Exception:
+            logger.error("advice_tool_failed kind=%s", kind)
+            return json.dumps({"ok": False, "code": "ADVICE_FAILED", "message": "建议生成失败，请核对已保存的个人信息和目标岗位后重试。"}, ensure_ascii=False), None
+
+    @tool(args_schema=AdviceInput, response_format="content_and_artifact")
+    async def suggest_resume_changes(jd_text: str = "", job_index: int | None = None, target_role: str = ""):
+        """根据目标岗位和当前已保存的个人信息，生成具体段落的简历修改建议。可用用户粘贴JD、最近岗位序号或通用岗位名称三选一。自动读取个人信息，无需先调用 read_resume；不会修改简历。"""
+        return await generate("resume", jd_text, job_index, target_role)
+
+    @tool(args_schema=AdviceInput, response_format="content_and_artifact")
+    async def create_learning_plan(jd_text: str = "", job_index: int | None = None, target_role: str = ""):
+        """根据目标岗位与已保存的个人信息，生成按优先级排序的学习主题、练习任务及预期成果。可用用户粘贴JD、最近岗位序号或通用岗位名称三选一。自动读取个人信息，无需先调用 read_resume。"""
+        return await generate("learning", jd_text, job_index, target_role)
+
+    return [suggest_resume_changes, create_learning_plan]

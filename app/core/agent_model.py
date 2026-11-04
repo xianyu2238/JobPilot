@@ -1,0 +1,77 @@
+"""Async Chat Completions tool calling, separate from JSON extraction."""
+
+import json
+import logging
+import time
+
+import httpx
+from langchain_core.messages import AIMessage, convert_to_openai_messages
+
+from app.core.config import Settings
+from app.core.errors import AppError
+
+logger = logging.getLogger("jobpilot.agent_model")
+
+
+class AgentModel:
+    def __init__(self, settings: Settings, transport: httpx.AsyncBaseTransport | None = None):
+        self.settings, self.transport = settings, transport
+
+    async def chat(self, messages, tools: list[dict], deadline: float, require_tool: bool = False) -> AIMessage:
+        settings = self.settings
+        if not settings.llm_base_url or not settings.llm_api_key.get_secret_value() or not settings.llm_model:
+            raise AppError(503, "LLM_NOT_CONFIGURED", "请先配置模型地址、API Key 和支持工具调用的文本模型，再重启后端。")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise AppError(504, "AGENT_TIMEOUT", "助手处理超时，请稍后重试。")
+        body = {
+            "model": settings.llm_model,
+            "messages": convert_to_openai_messages(messages),
+            "tools": tools, "tool_choice": "required" if require_tool else "auto", "stream": False, "max_tokens": 3000,
+            "temperature": 0,
+        }
+        if settings.llm_model.rsplit("/", 1)[-1].casefold().startswith("qwen"):
+            body["enable_thinking"] = settings.llm_enable_thinking
+        started = time.monotonic()
+        try:
+            async with httpx.AsyncClient(
+                transport=self.transport, proxy=settings.llm_proxy or None,
+                timeout=httpx.Timeout(min(remaining, settings.llm_timeout_seconds), connect=min(10, remaining)),
+            ) as client:
+                response = await client.post(
+                    settings.llm_base_url + "/chat/completions", json=body,
+                    headers={"Authorization": "Bearer " + settings.llm_api_key.get_secret_value()},
+                )
+            logger.info("agent_model status=%s duration_ms=%.0f", response.status_code, (time.monotonic() - started) * 1000)
+            if response.is_error:
+                raise AppError(502, "LLM_UPSTREAM_ERROR", "助手模型请求失败，请检查模型配置、网络及工具调用兼容性。")
+            if time.monotonic() >= deadline:
+                raise AppError(504, "AGENT_TIMEOUT", "助手处理超时，请稍后重试。")
+            choice = response.json()["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise AppError(502, "LLM_OUTPUT_TRUNCATED", "助手输出被截断，请缩短问题后重试。")
+            message = choice["message"]
+            content = message.get("content") or ""
+            if not isinstance(content, str) or len(content) > 30000:
+                raise ValueError("invalid content")
+            calls = []
+            for call in message.get("tool_calls") or []:
+                function = call["function"]
+                args = json.loads(function["arguments"])
+                if not isinstance(args, dict) or not isinstance(call["id"], str) or not call["id"]:
+                    raise ValueError("invalid tool call")
+                calls.append({"id": call["id"], "name": function["name"], "args": args, "type": "tool_call"})
+            if not calls and not content.strip():
+                raise ValueError("empty answer")
+            if require_tool and not calls:
+                logger.warning("agent_tool_policy_rejected code=LLM_TOOL_CALL_REQUIRED expected=read_resume reason=no_tool_call")
+                raise AppError(502, "LLM_TOOL_CALL_REQUIRED", "模型未按要求重新读取简历，已停止生成未经核对的回答。请重试，或更换支持工具调用的模型。")
+            if len({call["id"] for call in calls}) != len(calls):
+                raise ValueError("duplicate tool IDs")
+            return AIMessage(content=content, tool_calls=calls)
+        except httpx.TimeoutException:
+            raise AppError(504, "AGENT_TIMEOUT", "助手模型响应超时，请稍后重试。") from None
+        except httpx.RequestError:
+            raise AppError(502, "LLM_UPSTREAM_ERROR", "无法连接助手模型服务，请检查网络或代理。") from None
+        except (ValueError, KeyError, IndexError, TypeError):
+            raise AppError(502, "LLM_OUTPUT_INVALID", "模型未返回有效回答或工具调用，请检查模型是否支持工具调用。") from None
