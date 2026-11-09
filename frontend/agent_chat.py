@@ -18,11 +18,6 @@ def render_agent_chat(base):
         st.caption("围绕你的经历和目标岗位，逐步想清楚下一步。")
     with actions:
         if st.button("新建对话", key="agent_new_chat", width="stretch"):
-            if state.get("agent_session_id"):
-                try:
-                    request(base, "DELETE", f"/api/agent/sessions/{state.agent_session_id}")
-                except APIError as exc:
-                    state.agent_cleanup_warning = "旧对话未能从后端清理，将按过期时间自动释放。" + str(exc)
             state.agent_messages = []
             state.pop("agent_pending_request", None)
             state.pop("agent_session_id", None)
@@ -34,15 +29,17 @@ def render_agent_chat(base):
     if state.get("agent_cleanup_warning"):
         st.warning(state.pop("agent_cleanup_warning"))
     resume = state.get("resume")
-    jd = ""
-    context = (resume["resume_id"], resume["revision"], resume["parse_status"]) if resume else (None,)
+    if resume and not resume["resume_id"]:
+        resume = None
+    jd = st.text_area("粘贴招聘 JD（可选）", max_chars=15000, height=100, key="agent_jd")
+    context = (resume["resume_id"], resume["revision"], resume["parse_status"], jd) if resume else (None, jd)
     if state.get("agent_context") is not None and state.agent_context != context:
         st.warning("简历或岗位上下文已变化；下次提问将使用当前资料，旧回答仅供历史参考。")
     if state.get("editor_dirty"):
         st.warning("个人信息有未保存修改。岗位查询可继续；读取个人信息或生成建议前，请先回到个人信息页面保存。")
     with st.expander("当前上下文", expanded=False):
         if resume:
-            st.write("简历：已加载 · 版本 " + str(resume["revision"]))
+            st.write("个人信息：已加载当前保存内容")
             if state.get("editor_dirty"):
                 st.warning("有未保存修改，请先保存后再生成个人建议。")
             elif resume["parse_status"] == "text_ready":
@@ -96,7 +93,7 @@ def render_agent_chat(base):
         text = message.strip()
         state.agent_messages.append({"role": "user", "content": text})
         payload = {"message": text}
-        if resume and not state.get("editor_dirty"):
+        if resume and resume["resume_id"] and not state.get("editor_dirty"):
             payload["resume_id"] = resume["resume_id"]
             payload["resume_revision"] = resume["revision"]
         if jd.strip():
@@ -107,7 +104,7 @@ def render_agent_chat(base):
     if (message and message.strip()) or retry:
         # Refresh context on retry: never resubmit a stale resume revision.
         payload = {"message": state.agent_pending_request["message"], "jd_text": jd}
-        if resume and not state.get("editor_dirty"):
+        if resume and resume["resume_id"] and not state.get("editor_dirty"):
             payload.update(resume_id=resume["resume_id"], resume_revision=resume["revision"])
         if state.get("agent_session_id"):
             payload["session_id"] = state.agent_session_id

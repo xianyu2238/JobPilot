@@ -27,7 +27,7 @@ class MatchService:
     def __init__(self, store: MemoryRepository, model: ModelClient):
         self.store, self.model = store, model
 
-    def analyze(self, resume_id: str, jd_text: str, resume_revision: int | None = None, *, deadline: float | None = None, general_role: bool = False) -> MatchResponse:
+    def analyze(self, resume_id: str, jd_text: str, resume_revision: int | None = None, *, deadline: float | None = None, general_role: bool = False, target_basis=None, target_label=None, source_url=None) -> MatchResponse:
         text = normalize_text(jd_text)
         if not text or len(text) > 15000:
             raise AppError(422, "INPUT_INVALID", "请粘贴非空且不超过 15000 字符的岗位描述。")
@@ -67,8 +67,16 @@ class MatchService:
             original_quote="\n".join(sources[key].quote for key in dict.fromkeys(advice.source_ids)) or None,
             jd_quote=advice.jd_quote,
         ) for advice in draft.resume_suggestions]
-        return MatchResponse(
+        result = MatchResponse(
             resume_id=resume_id, overview=draft.overview, resume_suggestions=edits,
             learning_suggestions=draft.learning_suggestions,
             warnings=list(dict.fromkeys(resume.warnings + draft.warnings)),
+            resume_revision=resume.revision,
         )
+        if self.store.get(resume_id, "resume").response.revision != resume.revision:
+            raise AppError(409, "RESUME_VERSION_CONFLICT", "个人信息在分析期间已更新，请重新分析。")
+        if hasattr(self.store, "record_analysis"):
+            result.analysis_id = self.store.record_analysis(resume_id, resume.revision, text,
+                result.model_dump(mode="json"), self.model.settings.llm_model,
+                target_basis or ("role" if general_role else "jd"), target_label or text[:100], source_url)
+        return result

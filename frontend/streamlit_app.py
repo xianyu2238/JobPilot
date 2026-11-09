@@ -1,6 +1,5 @@
-"""Personal profile management and the Agent assistant."""
+﻿"""Authenticated personal profile, Agent assistant and history."""
 
-import hashlib
 import os
 from pathlib import Path
 import sys
@@ -14,36 +13,18 @@ from frontend.api_client import APIError, request
 from frontend.agent_chat import render_agent_chat
 from frontend.resume_editor import render_editor
 from frontend.resume_generation import render_generation
+from frontend.auth import require_login, account_page, logout_state
+from frontend.history import history_page
 
 st.set_page_config(page_title="JobPilot · 求职助手", page_icon="🧭", layout="wide")
 local_config = dotenv_values(Path(__file__).resolve().parents[1] / ".env")
 BASE = os.environ.get("JOBPILOT_API_BASE_URL", local_config.get("JOBPILOT_API_BASE_URL") or "http://127.0.0.1:8000")
+require_login(BASE)
 state = st.session_state
-for key, value in {"resume": None, "file_signature": None, "epoch": 0, "editor_dirty": False,
-                   "pending_structure": False, "active_page": "workspace", "upload_had_file": False}.items():
+for key, value in {"resume": None, "epoch": 0, "editor_dirty": False,
+                   "pending_structure": False, "active_page": "workspace"}.items():
     if key not in state:
         state[key] = value
-
-
-def show_error(exc):
-    st.error(str(exc))
-    if exc.request_id:
-        st.caption("请求编号：" + exc.request_id)
-    if exc.code in {"RESUME_NOT_FOUND", "RESUME_VERSION_CONFLICT"}:
-        st.warning("临时数据过期或版本已更新，请重新上传或加载已保存版本。")
-
-
-def discard(response):
-    if not response:
-        return True
-    try:
-        request(BASE, "DELETE", f"/api/resumes/{response['resume_id']}")
-        return True
-    except APIError as exc:
-        if exc.code == "RESUME_NOT_FOUND":
-            return True
-        st.warning("旧临时数据未删除，可恢复后端连接后重试清空。")
-        return False
 
 
 def invalidate_resume():
@@ -53,89 +34,125 @@ def invalidate_resume():
         state.pop(key, None)
 
 
-with st.sidebar:
-    st.title("🧭 JobPilot")
-    st.caption("把经历说清楚，把下一步想明白")
-    if st.button("个人信息", key="nav_workspace", type="primary" if state.active_page == "workspace" else "secondary", width="stretch"):
-        state.active_page = "workspace"
-        st.rerun()
-    if st.button("Agent 助手", key="nav_agent", type="primary" if state.active_page == "agent" else "secondary", width="stretch"):
-        state.active_page = "agent"
-        st.rerun()
-    st.divider()
-    for label in ["岗位调研", "模拟面试", "知识库", "历史记录"]:
-        st.button(label + " · 待实现", key="future_" + label, disabled=True, width="stretch")
-    st.divider()
-    st.caption("本地演示 · 临时保存，重启后失效")
-    if st.button("清空本次内容", width="stretch"):
-        chat_cleared = True
-        if state.get("agent_session_id"):
-            try:
-                request(BASE, "DELETE", f"/api/agent/sessions/{state.agent_session_id}")
-            except APIError as exc:
-                show_error(exc)
-                chat_cleared = False
-        if chat_cleared and discard(state.resume):
-            epoch = state.epoch + 1
-            state.clear()
-            state.epoch = epoch
+def show_error(exc):
+    st.error(str(exc))
+    if exc.request_id:
+        st.caption("请求编号：" + exc.request_id)
+    if exc.code in {"RESUME_NOT_FOUND", "RESUME_VERSION_CONFLICT"}:
+        st.warning("个人信息已变化，请重新加载已保存内容。")
+        if st.button("重新加载个人信息"):
+            state.profile_loaded = False
+            invalidate_resume()
             st.rerun()
 
-if state.active_page == "agent":
-    state.upload_had_file = False
+
+if not state.get("profile_loaded"):
+    try:
+        current = request(BASE, "GET", "/api/resumes/current")
+        state.resume, state.saved_at = current["resume"], current["updated_at"]
+        if current.get("generation"):
+            state.generated_resume = current["generation"]
+            state.generation_signature = (state.resume["resume_id"], state.resume["revision"], "")
+        state.profile_loaded = True
+    except APIError as exc:
+        st.error(str(exc))
+        if st.button("重试加载"):
+            st.rerun()
+        st.stop()
+
+with st.sidebar:
+    st.title("🧭 JobPilot")
+    st.caption("当前用户：" + state.auth_user["display_name"])
+    st.caption("把经历说清楚，把下一步想明白")
+    for page_key, label in [("workspace", "个人信息"), ("agent", "Agent 助手"), ("history", "历史记录"), ("account", "账户设置")]:
+        if st.button(label, key="nav_" + page_key, type="primary" if state.active_page == page_key else "secondary", width="stretch"):
+            state.active_page = page_key
+            st.rerun()
+    st.divider()
+    st.caption("已保存数据会在重新登录后恢复")
+    if st.button("退出登录", key="logout", width="stretch"):
+        try:
+            request(BASE, "POST", "/api/auth/logout")
+            logout_state("已退出登录，保存的数据仍然保留。")
+        except APIError as exc:
+            show_error(exc)
+
+if state.active_page != "workspace":
     for key in list(state):
         if key.startswith("editor_"):
             state[key] = state[key]
+if state.active_page == "agent":
     render_agent_chat(BASE)
+    st.stop()
+if state.active_page == "history":
+    history_page(BASE)
+    st.stop()
+if state.active_page == "account":
+    account_page(BASE)
     st.stop()
 
 st.title("个人信息")
-st.caption("上传简历后，识别结果会自动保存。后续修改请点击保存，助手将使用最新已保存的信息。")
+st.caption("你拥有一份当前简历。上传成功自动保存，编辑后点击保存修改。")
+if state.get("saved_at"):
+    st.caption("最近保存时间：" + state.saved_at)
 if state.get("flash_message"):
     st.success(state.pop("flash_message"))
 
 with st.container(border=True):
     st.subheader("上传与识别")
     uploaded = st.file_uploader("上传 PDF、PNG 或 JPG/JPEG 简历", type=["pdf", "png", "jpg", "jpeg"], key=f"upload_{state.epoch}")
-    st.caption("支持 PDF 和图片，默认最多 5 MiB、PDF 最多 5 页。")
-    data = uploaded.getvalue() if uploaded else None
-    signature = hashlib.sha256(uploaded.name.encode() + data + b"local").hexdigest() if uploaded else None
-    if signature != state.file_signature and (uploaded is not None or state.upload_had_file):
-        discard(state.resume)
-        invalidate_resume()
-        state.file_signature = signature
-    state.upload_had_file = uploaded is not None
-    if st.button("识别简历", disabled=not uploaded, type="primary", width="stretch"):
+    st.caption("支持 PDF 和图片，默认最多 5 MiB、PDF 最多 5 页。选择文件不会改变已保存内容。")
+    replacing = bool(state.resume and state.resume["resume_id"])
+    consent = st.checkbox("我确认用上传内容替换当前个人信息，不保留历史简历", key="replace_consent") if replacing else True
+    text_only = st.checkbox("仅保存识别原文，稍后手动填写", key="save_text_only")
+    if st.button("识别简历", disabled=not uploaded or not consent, type="primary", width="stretch"):
         previous = state.resume
-        invalidate_resume()
+        data = uploaded.getvalue()
         if len(data) > 5 * 1024 * 1024:
             st.error("文件最多 5 MiB，请精简后重试。")
-            state.resume = previous
         else:
             try:
-                with st.spinner("正在识别简历文字…"):
-                    state.resume = request(BASE, "POST", "/api/resumes", params={"recognition_mode": "local"}, files={"file": (uploaded.name, data, uploaded.type)})
-                discard(previous)
+                with st.spinner("正在识别并整理个人信息…"):
+                    params = {"recognition_mode": "local", "save_text_only": text_only}
+                    if previous and previous["resume_id"]:
+                        params["expected_revision"] = previous["revision"]
+                    saved = request(BASE, "POST", "/api/resumes", params=params, files={"file": (uploaded.name, data, uploaded.type)})
+                invalidate_resume()
+                state.resume = saved
+                state.saved_at = saved.get("updated_at")
                 state.pending_structure = True
+                state.flash_message = "识别结果已保存。"
                 st.rerun()
             except APIError as exc:
-                state.resume = previous
                 show_error(exc)
 
 if state.resume:
-    if state.resume["parse_status"] == "text_ready" and state.pending_structure:
+    if state.resume["parse_status"] == "text_ready" and state.pending_structure and not text_only:
         state.pending_structure = False
         try:
-            with st.spinner("正在整理个人信息、教育背景、实习经历、项目经历和个人技能…"):
-                # structure persists the first structured version before returning it.
+            with st.spinner("正在整理个人信息…"):
                 state.resume = request(BASE, "POST", f"/api/resumes/{state.resume['resume_id']}/structure", json={"expected_revision": state.resume["revision"]})
-            state.flash_message = "识别结果已自动保存，可到 Agent 助手中读取或获取建议。"
+            state.flash_message = "识别结果已自动保存。"
             st.rerun()
         except APIError as exc:
             show_error(exc)
+    if state.resume["pages"]:
+        with st.expander("原文件与识别原文"):
+            st.text_area("识别原文", value="\n\n".join(page["text"] for page in state.resume["pages"]), disabled=True, height=200,
+                         key=f"source_text_{state.resume['resume_id']}_{state.resume['revision']}")
+            if st.button("加载原文件下载", key="load_original"):
+                try:
+                    data = request(BASE, "GET", f"/api/resumes/{state.resume['resume_id']}/original")
+                    st.download_button("下载上传原文件", data=data, file_name=state.resume["filename"], on_click="ignore")
+                except APIError as exc:
+                    show_error(exc)
     render_editor(BASE, state.resume, show_error)
-# else:
-#     st.info("上传并识别后，五类个人信息会自动保存并填入编辑表单。")
+else:
+    st.info("你还没有保存个人信息，可以上传简历，或从空白表单开始。")
+    if st.button("手动填写个人信息", key="manual_profile"):
+        state.resume = {"resume_id": "", "filename": "手动填写", "revision": 0, "parse_status": "edited", "pages": [], "warnings": [],
+                        "parsed_data": {"personal_info": {}, "education": [], "experiences": [], "projects": [], "skills": []}}
+        st.rerun()
 
 st.divider()
 with st.expander("制作简历", expanded=False):

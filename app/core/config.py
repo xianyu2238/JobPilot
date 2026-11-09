@@ -19,6 +19,22 @@ class Settings(BaseSettings):
     app_name: str = Field(default="JobPilot", min_length=1)
     environment: Literal["development", "test", "production"] = "development"
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
+    database_url: SecretStr = Field(default=SecretStr(""))
+    database_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    data_directory: str = "data/documents"
+    auth_session_hours: int = Field(default=24, ge=1, le=720)
+
+    embedding_base_url: str = ""
+    embedding_proxy: str = ""
+    embedding_api_key: SecretStr = Field(default=SecretStr(""))
+    embedding_model: str = Field(default="", max_length=200)
+    embedding_dimensions: int | None = Field(default=None, ge=1, le=16000)
+    embedding_batch_size: int = Field(default=16, ge=1, le=64)
+    embedding_timeout_seconds: float = Field(default=60, ge=1, le=180)
+    embedding_max_text_chars: int = Field(default=6000, ge=100, le=30000)
+    embedding_reuse_llm_key: bool = False
+    embedding_send_dimensions: bool = False
+    embedding_query_instruction: str = Field(default="", max_length=500)
 
     llm_base_url: str = ""
     llm_api_key: SecretStr = Field(
@@ -57,7 +73,12 @@ class Settings(BaseSettings):
     resume_generation_max_tokens: int = Field(default=24000, ge=2000, le=32000)
     resume_generation_enable_thinking: bool = False
 
-    @field_validator("llm_base_url", "llm_proxy", "api_base_url", "resume_generation_base_url")
+    @field_validator("embedding_dimensions", mode="before")
+    @classmethod
+    def empty_embedding_dimensions(cls, value):
+        return None if isinstance(value, str) and not value.strip() else value
+
+    @field_validator("llm_base_url", "llm_proxy", "api_base_url", "resume_generation_base_url", "embedding_base_url", "embedding_proxy")
     @classmethod
     def validate_url(cls, value: str) -> str:
         from urllib.parse import urlsplit

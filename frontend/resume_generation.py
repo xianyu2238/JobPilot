@@ -1,5 +1,6 @@
 """Generate HTML from saved form data and open it in a separate browser tab."""
 
+import base64
 import streamlit as st
 
 from frontend.api_client import APIError, request
@@ -17,13 +18,13 @@ def render_generation(base, resume, dirty, show_error):
         state.generation_signature = signature
     if dirty:
         state.pop("generated_resume", None)
-    disabled = not resume or dirty or resume["parse_status"] == "text_ready"
+    disabled = not resume or not resume["resume_id"] or dirty or resume["parse_status"] == "text_ready"
     if dirty:
         st.caption("请先保存个人信息修改，再制作简历。")
-    elif not resume:
+    elif not resume or not resume["resume_id"]:
         st.caption("先上传并整理简历，或填写表单并保存。")
     else:
-        st.caption(f"使用已保存版本 r{resume['revision']}，由 DeepSeek 生成完整 HTML 排版。")
+        st.caption("使用当前已保存的个人信息，由 DeepSeek 生成完整 HTML 排版。")
     if st.button("使用 DeepSeek 制作简历", disabled=disabled, type="primary", width="stretch"):
         try:
             with st.spinner("DeepSeek 正在制作简历，请等待…"):
@@ -36,6 +37,14 @@ def render_generation(base, resume, dirty, show_error):
             show_error(exc)
     if state.get("generated_resume"):
         result = state.generated_resume
-        st.success("简历 HTML 已生成，点击下方链接查看排版。")
-        st.link_button("打开简历预览 ↗", url=base.rstrip("/") + result["preview_path"], width="stretch")
-        st.caption("预览在新页面打开。请核对生成内容；修改表单后需重新制作。链接在后端重启或临时数据过期后失效。")
+        st.success("简历 HTML 已生成。")
+        try:
+            document = request(base, "GET", result["preview_path"])
+            st.download_button("下载简历 HTML", data=document, file_name="resume.html", mime="text/html", width="stretch")
+            with st.expander("查看简历排版"):
+                raw = document if isinstance(document, bytes) else document.encode("utf-8")
+                # A data URL gives model-generated HTML an opaque origin, separated from the app.
+                st.iframe("data:text/html;base64," + base64.b64encode(raw).decode("ascii"), height=900)
+            st.caption("预览通过登录鉴权读取。请核对生成内容；修改个人信息后需重新制作。")
+        except APIError as exc:
+            show_error(exc)

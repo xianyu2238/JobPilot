@@ -18,6 +18,7 @@ class ResumeRecord:
     fingerprint: str = ""
     document_warnings: list[str] = field(default_factory=list)
     generation: GeneratedResume | None = None
+    original: bytes = b""
 
 
 class MemoryRepository:

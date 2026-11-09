@@ -43,7 +43,7 @@ class ResumeService:
             pages, previews, notes = extracted.pages, extracted.previews, extracted.warnings
         response = ResumeResponse(resume_id="", filename=filename, parsed_data=ParsedResume(),
                                   pages=pages, warnings=notes, parse_status="text_ready")
-        self.store.add("resume", ResumeRecord(response, previews, fingerprint, list(notes)))
+        self.store.add("resume", ResumeRecord(response, previews, fingerprint, list(notes), original=data))
         return response
 
     def parse(self, data: bytes, filename: str) -> ResumeResponse:

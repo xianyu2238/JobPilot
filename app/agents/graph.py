@@ -206,7 +206,9 @@ async def chat(body, settings, model, store, sessions, boss_service=None, analys
             # Never return an analysis of a version changed or deleted during generation.
             require_resume(store, body.resume_id, revision)
         answer = result["messages"][-1].content
-        metadata = {"resume_backed": read_success}
+        if result["job_cards"] and hasattr(store, "save_cards"):
+            store.save_cards(result["job_cards"])
+        metadata = {"resume_backed": read_success, "tool_steps": result["tool_steps"], "context_reset": reset}
         if result["job_search_performed"]:
             metadata["job_cards"] = result["job_cards"]
         if result["advice_results"]:

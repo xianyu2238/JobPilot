@@ -72,7 +72,9 @@ def prepare_html(raw: str, personal: dict) -> str:
             raise AppError(502, "GENERATION_FACT_CHANGED", "生成结果遗漏或修改了姓名/联系方式，请重试生成；原表单已保留。")
     document = "<!DOCTYPE html>\n" + "".join(parser.output)
     head = re.search(r"<head\b[^>]*>", document, flags=re.IGNORECASE)
-    meta = '<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+    # Downloads and opaque-origin iframe previews do not receive the HTTP CSP header.
+    embedded_csp = "default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src 'none'; font-src 'none'; connect-src 'none'; base-uri 'none'; form-action 'none'"
+    meta = '<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">' + '<meta http-equiv="Content-Security-Policy" content="' + escape(embedded_csp, quote=True) + '">'
     if head:
         document = document[:head.end()] + meta + document[head.end():]
     else:

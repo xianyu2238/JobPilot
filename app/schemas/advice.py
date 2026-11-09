@@ -25,6 +25,7 @@ class AdviceResult(Schema):
     learning_suggestions: list[LearningAdvice] = Field(default_factory=list)
     warnings: list[str] = Field(default_factory=list)
     source_url: str | None = None
+    analysis_id: str | None = None
 
     @field_validator("source_url")
     @classmethod

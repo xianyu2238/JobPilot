@@ -121,8 +121,12 @@ def render_editor(base, resume, show_error):
                 st.error("请填写记录的名称和内容、技能名称，或删除不需要的空记录。")
             else:
                 try:
-                    state.resume = api.request(base, "PUT", f"/api/resumes/{resume['resume_id']}",
-                                               json={"expected_revision": resume["revision"], "parsed_data": values})
+                    if resume["resume_id"]:
+                        state.resume = api.request(base, "PUT", f"/api/resumes/{resume['resume_id']}",
+                                                   json={"expected_revision": resume["revision"], "parsed_data": values})
+                    else:
+                        state.resume = api.request(base, "POST", "/api/resumes/manual", json=values)
+                    state.saved_at = state.resume.get("updated_at")
                     state.editor_dirty = False
                     state.flash_message = "修改已保存，助手将使用最新版本。"
                     st.rerun()

@@ -1,6 +1,7 @@
 """Shared contracts for document extraction and direct JD advice."""
 
 from typing import Literal
+from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
@@ -111,6 +112,7 @@ class ResumeResponse(Schema):
     confirmed: bool = False
     parse_status: Literal["text_ready", "structured", "edited"] = "structured"
     revision: int = Field(default=1, ge=1)
+    updated_at: datetime | None = None
 
 
 class ConfirmInput(Schema):
@@ -191,3 +193,5 @@ class MatchResponse(Schema):
     resume_suggestions: list[EditAdvice]
     learning_suggestions: list[LearningAdvice]
     warnings: list[str]
+    analysis_id: str | None = None
+    resume_revision: int | None = None

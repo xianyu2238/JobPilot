@@ -51,6 +51,7 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
                 tasks[key] = asyncio.create_task(asyncio.to_thread(
                     MatchService(store, model).analyze, resume_id, description, resume.revision,
                     deadline=deadline, general_role=basis == "role",
+                    target_basis=basis, target_label=label, source_url=source_url,
                 ))
             analysis = await tasks[key]
             require_resume(store, resume_id, resume.revision)
@@ -65,6 +66,7 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
                 resume_suggestions=analysis.resume_suggestions if kind == "resume" else [],
                 learning_suggestions=analysis.learning_suggestions if kind == "learning" else [],
                 warnings=notes, source_url=source_url,
+                analysis_id=analysis.analysis_id,
             ).model_dump(mode="json")
             return json.dumps({"ok": True, **artifact}, ensure_ascii=False), artifact
         except AppError as exc:

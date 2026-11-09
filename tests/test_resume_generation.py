@@ -63,8 +63,9 @@ def test_cleanup_removes_active_content_preserves_styles():
     malicious = HTML.replace("</body>",'<script>fetch("https://bad.test")</script><iframe src="https://bad.test">evil</iframe><img src="https://bad.test"><a href="javascript:alert(1)" onclick="evil()">文字</a><meta http-equiv="refresh" content="0; url=https://bad.test"></body>')
     result = prepare_html(malicious,{"name":"Saved Candidate"})
     assert "<style>body" in result and "文字" in result
-    for value in ("<script","<iframe","<img","onclick", "javascript:","http-equiv", "bad.test"):
+    for value in ("<script","<iframe","<img","onclick", "javascript:", 'http-equiv="refresh"', "bad.test"):
         assert value not in result
+    assert 'http-equiv="Content-Security-Policy"' in result
 
 
 @pytest.mark.parametrize("raw,code",[("", "GENERATION_HTML_INVALID"),("<html><body>unfinished", "GENERATION_HTML_INVALID"),(HTML.replace("Saved Candidate","Another Person"),"GENERATION_FACT_CHANGED")])

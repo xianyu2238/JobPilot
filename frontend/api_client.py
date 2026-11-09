@@ -24,6 +24,11 @@ class APIError(Exception):
 
 
 def request(base: str, method: str, path: str, **kwargs):
+    import streamlit as st
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+    in_page = get_script_run_ctx(suppress_warning=True) is not None
+    if in_page and st.session_state.get("auth_token"):
+        kwargs["headers"] = {**kwargs.get("headers", {}), "Authorization": "Bearer " + st.session_state.auth_token}
     try:
         # Do not send localhost requests through an operating-system proxy.
         with httpx.Client(timeout=httpx.Timeout(response_timeout(path.endswith("/generate"), path == "/api/agent/chat"), connect=5), trust_env=False) as client:
@@ -37,8 +42,12 @@ def request(base: str, method: str, path: str, **kwargs):
             code = body.get("code", "")
         except ValueError:
             message, code = "后端返回异常，请检查服务状态。", ""
+        if in_page and code in {"AUTH_REQUIRED", "AUTH_EXPIRED"}:
+            st.session_state.clear()
+            st.session_state.auth_flash = "登录已失效，请重新登录。"
+            st.rerun()
         raise APIError(message, code, response.headers.get("X-Request-ID", ""))
     if response.status_code == 204:
         return None
-    binary = response.headers.get("content-type", "").startswith("image/")
-    return response.content if binary else response.json()
+    is_json = response.headers.get("content-type", "").startswith("application/json")
+    return response.json() if is_json else response.content

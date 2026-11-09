@@ -15,7 +15,15 @@ def render_advice_results(results):
         with st.container(border=True):
             st.subheader("简历修改建议" if result.kind == "resume" else "学习计划")
             st.text(result.target)
-            st.caption(f"基于已保存的个人信息 r{result.resume_revision}")
+            if result.basis == "role":
+                st.caption("通用岗位方向建议，不代表某家企业的具体要求。")
+            elif result.basis == "job_card":
+                st.caption("依据搜索岗位摘要，未取得完整 JD。")
+            current = st.session_state.get("resume")
+            if current and (current["resume_id"] != result.resume_id or current["revision"] != result.resume_revision):
+                st.warning("个人信息已更新，这份建议仅供历史参考，建议重新分析。")
+            else:
+                st.caption("基于生成时已保存的个人信息")
             st.write(result.overview)
             if result.kind == "resume":
                 for index, item in enumerate(result.resume_suggestions, start=1):
@@ -39,3 +47,7 @@ def render_advice_results(results):
                         st.text(item.jd_quote)
             if result.source_url:
                 st.link_button("查看目标岗位原文", result.source_url)
+            if result.warnings:
+                with st.expander("结果说明与待核对事项"):
+                    for warning in result.warnings:
+                        st.text(warning)

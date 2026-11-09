@@ -1,1 +1,1 @@
-"""Reserved for SQLAlchemy database models introduced in stage 3."""
+"""Stage 3 SQLAlchemy models; import persistence to register all table metadata."""
