@@ -1,0 +1,44 @@
+"""Render verified knowledge excerpts and owner-checked source pages."""
+
+import streamlit as st
+
+from frontend import api_client as api
+
+
+def page_label(start, end):
+    if start is None:
+        return "章节来源"
+    if end is None or start == end:
+        return f"第 {start} 页"
+    return f"第 {start}–{end} 页"
+
+
+def render_knowledge_sources(base, sources, key_prefix):
+    for index, source in enumerate(sources, 1):
+        start, end = source["page_start"], source["page_end"]
+        key = f"{key_prefix}_{index}_{source['chunk_id']}"
+        with st.expander(f"{index}. {source['filename']} · {page_label(start, end)}", expanded=index == 1):
+            if source["section_path"]:
+                st.text(" / ".join(source["section_path"]))
+            st.text(source["excerpt"])
+            if source.get("parent_excerpt") and st.checkbox("查看小节上下文", key=f"{key}_context"):
+                st.caption(page_label(source.get("parent_page_start"), source.get("parent_page_end")))
+                st.text(source["parent_excerpt"])
+            if not source.get("available", True):
+                st.caption("原始资料已不可用，以上为当时引用的摘录。")
+                continue
+            if start is None:
+                continue
+            columns = st.columns([1, 3], vertical_alignment="bottom")
+            if start == (end or start):
+                page = start
+            else:
+                page = columns[0].selectbox("原文页码", range(start, end + 1), key=f"{key}_number")
+            if columns[1].button(f"查看原文第 {page} 页", key=f"{key}_open"):
+                try:
+                    original = api.request(base, "GET", f"/api/knowledge/documents/{source['document_id']}/pages/{page}")
+                    if original["status"] == "needs_review":
+                        st.caption("本页含图，可以在知识库里下载原 PDF 核对。")
+                    st.text(original["text"] or "该页没有可显示的提取文字。")
+                except api.APIError as exc:
+                    st.warning(str(exc))

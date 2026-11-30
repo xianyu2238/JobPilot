@@ -16,7 +16,11 @@ async def agent_chat(body: AgentInput, request: Request):
     if body.resume_id and hasattr(repository, "current"):
         # Reject foreign IDs before exposing any context to the model.
         repository.get(body.resume_id, "resume")
-    return await chat(body, app.settings, app.agent_model, repository, sessions(request), app.boss_jobs, app.model)
+    user = getattr(request.state, "user", None)
+    return await chat(
+        body, app.settings, app.agent_model, repository, sessions(request), app.boss_jobs, app.model,
+        database=app.database, user_id=user.id if user else None, intent_router=app.intent_router,
+    )
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

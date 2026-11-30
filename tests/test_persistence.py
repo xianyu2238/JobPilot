@@ -10,7 +10,8 @@ from alembic.config import Config
 from fastapi.testclient import TestClient
 import httpx
 import pytest
-from sqlalchemy import func, select, update
+from sqlalchemy import Float, func, inspect, literal, select, update
+from sqlalchemy.exc import DataError, IntegrityError
 from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.config import Settings
@@ -19,6 +20,10 @@ from app.core.errors import AppError
 from app.core.llm import ModelClient
 from app.main import create_app
 from app.models.base import utc_now
+from app.models.knowledge import (
+    KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeIndexJob, KnowledgePage,
+)
+from app.models.vector import Vector
 from app.models.persistence import Analysis, AuthSession, ChatMessage, ChatSession, Resume, User
 from app.repositories.sql_history import AgentSessions
 from conftest import FakeOCR, JD, fake_completion, pdf_bytes
@@ -297,3 +302,91 @@ def test_demo_seed_creates_synthetic_profile_and_does_not_overwrite(persistent_a
         assert client.get("/api/resumes/current").json()["resume"]["parsed_data"]["projects"]
         assert len(client.get("/api/history/analyses").json()) == 1
         assert len(client.get("/api/history/sessions").json()) == 1
+
+
+def test_knowledge_schema_constraints_and_vector_round_trip(persistent_app):
+    database = persistent_app.state.database
+    with database.transaction() as session:
+        owner = User(email="owner@example.com", display_name="Owner", password_hash="unused")
+        other = User(email="other@example.com", display_name="Other", password_hash="unused")
+        session.add_all([owner, other])
+        session.flush()
+
+        base = KnowledgeBase(user_id=owner.id, name="Personal")
+        session.add(base)
+        session.flush()
+
+        def document(storage_key, user_id=owner.id, sha256="a" * 64):
+            return KnowledgeDocument(
+                knowledge_base_id=base.id, user_id=user_id, filename="sample.pdf",
+                media_type="application/pdf", storage_key=storage_key, sha256=sha256,
+            )
+
+        def rejects(record, error_type=IntegrityError):
+            with pytest.raises(error_type), session.begin_nested():
+                session.add(record)
+                session.flush()
+
+        sample = document("sample")
+        another = document("another", sha256="b" * 64)
+        session.add_all([sample, another])
+        session.flush()
+        rejects(KnowledgeBase(user_id=owner.id, name="Duplicate base"))
+        rejects(document("duplicate"))
+        rejects(document("wrong-owner", user_id=other.id, sha256="c" * 64))
+
+        parent = KnowledgeChunk(
+            document_id=sample.id, chunk_index=0, chunk_type="parent",
+            content="Complete question and answer", chunking_version="test",
+            page_start=1, page_end=2,
+        )
+        vector = [1.0] + [0.0] * 1023
+        session.add_all([
+            parent,
+            KnowledgePage(document_id=sample.id, page_number=1, page_type="text",
+                          status="ready", extracted_text="Sample text"),
+            KnowledgeIndexJob(document_id=sample.id),
+        ])
+        session.flush()
+        rejects(KnowledgeIndexJob(document_id=sample.id, status="running"))
+        rejects(KnowledgeChunk(
+            document_id=another.id, chunk_index=0, parent_id=parent.id,
+            chunk_type="child", content="Wrong document", chunking_version="test",
+        ))
+        child = KnowledgeChunk(
+            document_id=sample.id, chunk_index=1, parent_id=parent.id,
+            chunk_type="child", content="Sample answer", chunking_version="test",
+            embedding=vector,
+        )
+        session.add(child)
+        session.flush()
+        session.refresh(child)
+        assert child.embedding == vector
+
+        if database.engine.dialect.name == "postgresql":
+            distance = KnowledgeChunk.embedding.op("OPERATOR(public.<=>)", return_type=Float)(
+                literal(vector, type_=Vector(1024)),
+            )
+            assert session.scalar(select(distance).where(KnowledgeChunk.id == child.id)) == 0.0
+            rejects(KnowledgeChunk(
+                document_id=sample.id, chunk_index=2, chunk_type="child",
+                content="Wrong dimensions", chunking_version="test", embedding=[1.0, 0.0],
+            ), DataError)
+
+        session.delete(sample)
+        session.flush()
+        for related in (KnowledgePage, KnowledgeChunk, KnowledgeIndexJob):
+            assert session.scalar(select(func.count()).select_from(related)) == 0
+        assert session.get(KnowledgeDocument, another.id) is not None
+
+
+def test_knowledge_migration_can_downgrade_and_upgrade(persistent_app):
+    with persistent_app.state.database.engine.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.downgrade(config, "0001_stage3")
+        tables = inspect(connection).get_table_names()
+        assert "users" in tables
+        assert not any(name.startswith("knowledge_") for name in tables)
+        command.upgrade(config, "head")
+        assert sum(name.startswith("knowledge_") for name in inspect(connection).get_table_names()) == 5

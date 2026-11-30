@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+from uuid import uuid4
 
 from dotenv import dotenv_values
 import httpx
@@ -23,7 +24,17 @@ class APIError(Exception):
         super().__init__(message)
 
 
-def request(base: str, method: str, path: str, **kwargs):
+def clear_auth_session(message):
+    import streamlit as st
+
+    state = st.session_state
+    state.clear()
+    state.auth_cookie_checked = True
+    state.auth_browser_action = ("DELETE", uuid4().hex)
+    state.auth_flash = message
+
+
+def request(base: str, method: str, path: str, *, recover_session=False, **kwargs):
     import streamlit as st
     from streamlit.runtime.scriptrunner import get_script_run_ctx
     in_page = get_script_run_ctx(suppress_warning=True) is not None
@@ -42,9 +53,8 @@ def request(base: str, method: str, path: str, **kwargs):
             code = body.get("code", "")
         except ValueError:
             message, code = "后端返回异常，请检查服务状态。", ""
-        if in_page and code in {"AUTH_REQUIRED", "AUTH_EXPIRED"}:
-            st.session_state.clear()
-            st.session_state.auth_flash = "登录已失效，请重新登录。"
+        if in_page and not recover_session and code in {"AUTH_REQUIRED", "AUTH_EXPIRED"}:
+            clear_auth_session("登录已失效，请重新登录。")
             st.rerun()
         raise APIError(message, code, response.headers.get("X-Request-ID", ""))
     if response.status_code == 204:

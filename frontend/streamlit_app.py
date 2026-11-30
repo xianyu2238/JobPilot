@@ -15,6 +15,7 @@ from frontend.resume_editor import render_editor
 from frontend.resume_generation import render_generation
 from frontend.auth import require_login, account_page, logout_state
 from frontend.history import history_page
+from frontend.knowledge import knowledge_page
 
 st.set_page_config(page_title="JobPilot · 求职助手", page_icon="🧭", layout="wide")
 local_config = dotenv_values(Path(__file__).resolve().parents[1] / ".env")
@@ -64,7 +65,7 @@ with st.sidebar:
     st.title("🧭 JobPilot")
     st.caption("当前用户：" + state.auth_user["display_name"])
     st.caption("把经历说清楚，把下一步想明白")
-    for page_key, label in [("workspace", "个人信息"), ("agent", "Agent 助手"), ("history", "历史记录"), ("account", "账户设置")]:
+    for page_key, label in [("workspace", "个人信息"), ("agent", "Agent 助手"), ("knowledge", "知识库"), ("history", "历史记录"), ("account", "账户设置")]:
         if st.button(label, key="nav_" + page_key, type="primary" if state.active_page == page_key else "secondary", width="stretch"):
             state.active_page = page_key
             st.rerun()
@@ -83,6 +84,9 @@ if state.active_page != "workspace":
             state[key] = state[key]
 if state.active_page == "agent":
     render_agent_chat(BASE)
+    st.stop()
+if state.active_page == "knowledge":
+    knowledge_page(BASE)
     st.stop()
 if state.active_page == "history":
     history_page(BASE)

@@ -5,16 +5,25 @@ from alembic import context
 from app.core.config import Settings
 from app.core.database import build_engine, database_url
 from app.models.base import Base
-import app.models.persistence  # noqa: F401 -- register all model metadata
+import app.models.knowledge  # noqa: F401 -- registers knowledge and persistence metadata
+from app.models.vector import Vector
 
 config = context.config
 target_metadata = Base.metadata
 
 
 def run(connection):
-    context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
-    with context.begin_transaction():
-        context.run_migrations()
+    dialect = connection.dialect
+    reflected_types = getattr(dialect, "ischema_names", None)
+    if dialect.name == "postgresql":
+        dialect.ischema_names = {**reflected_types, "vector": Vector, "public.vector": Vector}
+    try:
+        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        with context.begin_transaction():
+            context.run_migrations()
+    finally:
+        if dialect.name == "postgresql":
+            dialect.ischema_names = reflected_types
 
 
 if context.is_offline_mode():

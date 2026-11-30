@@ -3,8 +3,10 @@
 import streamlit as st
 
 from frontend.api_client import APIError, request
+from frontend.agent_trace import render_agent_trace
 from frontend.job_cards import render_job_cards
 from frontend.advice_results import render_advice_results
+from frontend.knowledge_sources import render_knowledge_sources
 
 
 def render_agent_chat(base):
@@ -15,7 +17,7 @@ def render_agent_chat(base):
     title, actions = st.columns([4, 1])
     with title:
         st.title("Agent 助手")
-        st.caption("围绕你的经历和目标岗位，逐步想清楚下一步。")
+        st.caption("直接提问，助手会识别岗位查询、简历建议和知识库检索。")
     with actions:
         if st.button("新建对话", key="agent_new_chat", width="stretch"):
             state.agent_messages = []
@@ -25,13 +27,31 @@ def render_agent_chat(base):
             state.pop("agent_context", None)
             st.rerun()
 
-    st.caption("个人信息读取 · 岗位查询 · 简历修改建议 · 学习计划")
     if state.get("agent_cleanup_warning"):
         st.warning(state.pop("agent_cleanup_warning"))
     resume = state.get("resume")
     if resume and not resume["resume_id"]:
         resume = None
     jd = st.text_area("粘贴招聘 JD（可选）", max_chars=15000, height=100, key="agent_jd")
+    topic = None
+    if st.toggle(
+        "按岗位筛选知识库", key="agent_filter_knowledge",
+        help="只限定知识库的搜索范围，岗位查询和简历建议仍会按问题自动处理。",
+    ):
+        try:
+            catalog = request(base, "GET", "/api/knowledge/documents", params={"limit": 1})
+            topics = catalog["topics"]
+        except APIError as exc:
+            st.error(str(exc))
+            topics = []
+        options = [None, "", *topics]
+        chosen_topic = state.get("agent_knowledge_topic")
+        if chosen_topic not in options:
+            options.append(chosen_topic)
+        topic = st.selectbox(
+            "岗位主题", options, key="agent_knowledge_topic",
+            format_func=lambda value: "全部资料" if value is None else value or "未分类",
+        )
     context = (resume["resume_id"], resume["revision"], resume["parse_status"], jd) if resume else (None, jd)
     if state.get("agent_context") is not None and state.agent_context != context:
         st.warning("简历或岗位上下文已变化；下次提问将使用当前资料，旧回答仅供历史参考。")
@@ -53,24 +73,25 @@ def render_agent_chat(base):
     if not state.agent_messages:
         with st.container(border=True):
             st.subheader("从一个具体问题开始")
-            st.write("查询真实岗位，或根据已保存的个人信息获取针对性的修改建议与学习计划。")
-            st.markdown("- 查一下上海 Python 后端全职岗位的薪资\n- 针对 Python 后端工程师，给我简历修改建议\n- 根据第二个岗位制定学习计划")
+            st.markdown(
+                "- 查一下上海 Python 后端全职岗位的薪资\n"
+                "- 针对 Python 后端工程师，给我简历修改建议\n"
+                "- 滑动窗口记忆怎么只保留最近一轮对话？"
+            )
 
-    for message in state.agent_messages:
+    for index, message in enumerate(state.agent_messages):
         with st.chat_message(message["role"]):
             st.markdown(message["content"])
             if message.get("job_cards"):
                 render_job_cards(message["job_cards"])
             if message.get("advice_results"):
                 render_advice_results(message["advice_results"])
+            if message.get("knowledge_sources"):
+                render_knowledge_sources(base, message["knowledge_sources"], f"agent_source_{index}")
             if message.get("context_reset"):
                 st.caption("本轮上下文已更新，未沿用旧资料的对话历史。")
+            render_agent_trace(message)
             if message.get("tool_steps"):
-                with st.expander("工具执行记录"):
-                    for step in message["tool_steps"]:
-                        icon = "✓" if step["status"] == "success" else "!"
-                        st.write(f"{icon} {step['tool']} · {step['summary']}")
-                        st.caption(f"耗时 {step['duration_ms']} ms")
                 if any(step.get("code") in {"BOSS_LOGIN_REQUIRED", "BOSS_TIMEOUT", "BOSS_BROWSER_UNAVAILABLE"} for step in message["tool_steps"]):
                     with st.expander("连接 BOSS直聘"):
                         st.write("在本机项目目录运行以下命令，在打开的浏览器中登录或完成验证，然后回到终端按 Enter 保存会话，再重新提问。")
@@ -85,14 +106,18 @@ def render_agent_chat(base):
         if error["code"] == "AGENT_SESSION_NOT_FOUND":
             st.warning("请点击「新建对话」，再重新发送问题。")
 
+    latest = next((item for item in reversed(state.agent_messages) if item["role"] == "assistant"), {})
+    if latest.get("pending_clarification"):
+        st.info(f"计划待补充 · {latest['pending_clarification']} 直接回复即可继续，也可以发送「取消计划」。")
+
     retry = bool(state.get("agent_pending_request")) and st.button(
         "重试上一条消息", key="agent_retry",
     )
-    message = st.chat_input("输入你的求职问题…", key="agent_chat_input", max_chars=4000)
+    message = st.chat_input("输入问题…", key="agent_chat_input", max_chars=4000)
     if message and message.strip():
         text = message.strip()
         state.agent_messages.append({"role": "user", "content": text})
-        payload = {"message": text}
+        payload = {"message": text, "knowledge_topic": topic}
         if resume and resume["resume_id"] and not state.get("editor_dirty"):
             payload["resume_id"] = resume["resume_id"]
             payload["resume_revision"] = resume["revision"]
@@ -103,7 +128,10 @@ def render_agent_chat(base):
         state.agent_pending_request = payload
     if (message and message.strip()) or retry:
         # Refresh context on retry: never resubmit a stale resume revision.
-        payload = {"message": state.agent_pending_request["message"], "jd_text": jd}
+        payload = {
+            "message": state.agent_pending_request["message"], "jd_text": jd,
+            "knowledge_topic": state.agent_pending_request.get("knowledge_topic"),
+        }
         if resume and resume["resume_id"] and not state.get("editor_dirty"):
             payload.update(resume_id=resume["resume_id"], resume_revision=resume["revision"])
         if state.get("agent_session_id"):
@@ -116,6 +144,10 @@ def render_agent_chat(base):
                                          "tool_steps": response["tool_steps"],
                                          "job_cards": response.get("job_cards", []),
                                          "advice_results": response.get("advice_results", []),
+                                         "knowledge_sources": response.get("knowledge_sources", []),
+                                         "intent_trace": response.get("intent_trace", []),
+                                         "plan": response.get("plan", []),
+                                         "pending_clarification": response.get("pending_clarification"),
                                          "context_reset": response.get("context_reset", False)})
             state.agent_context = context
             state.pop("agent_pending_request", None)

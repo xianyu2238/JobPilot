@@ -121,3 +121,68 @@ def test_account_password_change_and_expired_login_clears_user_state(page_backen
     assert not page.exception
     assert "auth_user" not in page.session_state
     assert not page.file_uploader
+
+
+def test_browser_session_cookie_is_scoped_and_requires_a_valid_bearer(page_backend, persistent_app):
+    from http.cookies import SimpleCookie
+
+    from app.schemas.auth import SESSION_COOKIE
+
+    route = "https://127.0.0.1:8000/api/auth/browser-session"
+    origin = "https://127.0.0.1:8501"
+    persistent_app.state.settings.browser_origins = origin
+    headers = {"Origin": origin}
+
+    preflight = page_backend.options(route, headers={
+        **headers, "Access-Control-Request-Method": "POST",
+        "Access-Control-Request-Headers": "authorization",
+    })
+    assert preflight.status_code == 204
+    assert preflight.headers["access-control-allow-origin"] == origin
+    assert preflight.headers["access-control-allow-credentials"] == "true"
+    assert page_backend.post(route, headers=headers).status_code == 401
+
+    signed_in = account(page_backend)
+    denied = page_backend.post(route, headers={"Origin": "https://127.0.0.1:9999"})
+    assert denied.status_code == 403
+    assert "set-cookie" not in denied.headers and "access-control-allow-origin" not in denied.headers
+
+    saved = page_backend.post(route, headers=headers)
+    assert saved.status_code == 204
+    cookie = SimpleCookie(saved.headers["set-cookie"])[SESSION_COOKIE]
+    assert cookie.value == signed_in["access_token"]
+    assert cookie["httponly"] and cookie["secure"]
+    assert cookie["samesite"] == "lax" and cookie["path"] == "/_stcore/stream"
+    assert 0 < int(cookie["max-age"]) <= persistent_app.state.settings.auth_session_hours * 3600
+    browser_only = {"Cookie": f"{SESSION_COOKIE}={cookie.value}", "Authorization": ""}
+    assert page_backend.get("/api/auth/me", headers=browser_only).status_code == 401
+
+    cleared = page_backend.delete(route, headers=headers)
+    assert cleared.status_code == 204
+    assert SimpleCookie(cleared.headers["set-cookie"])[SESSION_COOKIE]["max-age"] == "0"
+    assert page_backend.post("/api/auth/logout").status_code == 204
+    assert page_backend.post(route, headers=headers).status_code == 401
+
+
+def test_new_streamlit_session_recovers_from_cookie_and_rejects_revoked_token(page_backend, monkeypatch):
+    import streamlit as st
+
+    from app.schemas.auth import SESSION_COOKIE
+
+    signed_in = account(page_backend)
+    token = signed_in["access_token"]
+    page_backend.headers.pop("Authorization")
+    monkeypatch.setattr(type(st.context), "cookies", property(lambda _: {SESSION_COOKIE: token}))
+
+    refreshed = new_page()
+    assert not refreshed.exception
+    assert refreshed.session_state["auth_user"]["id"] == signed_in["user"]["id"]
+    assert refreshed.session_state["auth_token"] == token
+    assert any(item.value == "个人信息" for item in refreshed.title)
+
+    assert page_backend.post("/api/auth/logout", headers={"Authorization": "Bearer " + token}).status_code == 204
+    after_logout = new_page()
+    assert not after_logout.exception
+    assert "auth_token" not in after_logout.session_state
+    assert after_logout.text_input(key="login_email").value == ""
+    assert any("已失效" in item.value for item in after_logout.info)

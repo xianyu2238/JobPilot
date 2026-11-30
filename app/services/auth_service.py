@@ -2,7 +2,7 @@
 
 import hashlib
 import secrets
-from datetime import timedelta
+from datetime import timedelta, timezone
 
 from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError, InvalidHashError
@@ -63,17 +63,23 @@ class AuthService:
             return LoginResponse(user=public_user(user), access_token=token, expires_at=expires)
 
     def authenticate(self, authorization):
+        return self.authenticated_session(authorization)[0]
+
+    def authenticated_session(self, authorization):
         scheme, _, token = authorization.partition(" ")
         if scheme.lower() != "bearer" or not 32 <= len(token) <= 256:
             raise AppError(401, "AUTH_REQUIRED", "请先登录。")
         with self.db.transaction() as session:
-            user = session.scalar(select(User).join(AuthSession, AuthSession.user_id == User.id).where(
+            result = session.execute(select(User, AuthSession.expires_at).join(AuthSession, AuthSession.user_id == User.id).where(
                 AuthSession.token_digest == digest(token), AuthSession.revoked_at.is_(None),
                 AuthSession.expires_at > utc_now(),
-            ))
-            if user is None:
+            )).first()
+            if result is None:
                 raise AppError(401, "AUTH_EXPIRED", "登录已失效，请重新登录。")
-            return public_user(user)
+            user, expires = result
+            if expires.tzinfo is None:
+                expires = expires.replace(tzinfo=timezone.utc)
+            return public_user(user), expires
 
     def logout(self, token):
         with self.db.transaction() as session:

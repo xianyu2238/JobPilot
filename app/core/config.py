@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     database_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
     data_directory: str = "data/documents"
     auth_session_hours: int = Field(default=24, ge=1, le=720)
+    browser_origins: str = "http://127.0.0.1:8501,http://localhost:8501"
 
     embedding_base_url: str = ""
     embedding_proxy: str = ""

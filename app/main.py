@@ -20,14 +20,16 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.llm import ModelClient
 from app.core.agent_model import AgentModel
+from app.agents.intent import IntentRouter
 from app.repositories.agent_memory import AgentMemory
 from app.core.logging import configure_logging
 from app.repositories.memory import MemoryRepository
 from app.services.ocr_service import LocalOCR
 from app.services.resume_generation_service import ResumeGenerationService
 from app.services.boss_service import BossJobService
-from app.api.auth import router as auth_router
+from app.api.auth import BROWSER_SESSION_PATH, router as auth_router
 from app.api.history import router as history_router
+from app.api.knowledge import router as knowledge_router
 from app.core.database import Database
 from app.services.auth_service import AuthService
 from app.repositories.sql_resume import ResumeRepository
@@ -57,6 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.store = MemoryRepository(settings.store_capacity, settings.store_ttl_seconds)
     application.state.model = ModelClient(settings)
     application.state.agent_model = AgentModel(settings)
+    application.state.intent_router = IntentRouter(settings, ModelClient(settings) if settings.environment != "test" else None)
     application.state.agent_sessions = AgentMemory(settings.store_capacity, settings.store_ttl_seconds)
     application.state.boss_jobs = BossJobService(settings)
     application.state.ocr = LocalOCR(settings)
@@ -92,8 +95,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             else:
                 if request.url.path.startswith("/api/"):
                     public = request.method == "POST" and request.url.path in {"/api/auth/register", "/api/auth/login"}
+                    browser_bridge = request.url.path == BROWSER_SESSION_PATH
                     legacy_test = settings.environment == "test" and database is None
-                    if not public and not legacy_test:
+                    if not public and not browser_bridge and not legacy_test:
                         if database is None:
                             raise AppError(503, "DATABASE_NOT_CONFIGURED", "请配置数据库并执行迁移后使用。")
                         user = await run_in_threadpool(application.state.auth.authenticate, request.headers.get("authorization", ""))
@@ -127,6 +131,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(agent_router)
     application.include_router(auth_router)
     application.include_router(history_router)
+    application.include_router(knowledge_router)
     return application
 
 

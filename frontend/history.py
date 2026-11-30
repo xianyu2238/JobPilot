@@ -3,7 +3,9 @@
 import streamlit as st
 
 from frontend import api_client as api
+from frontend.agent_trace import render_agent_trace
 from frontend.advice_results import render_advice_results
+from frontend.knowledge_sources import render_knowledge_sources
 
 
 def history_page(base):
@@ -30,13 +32,21 @@ def history_page(base):
             if st.button("继续这段对话", type="primary"):
                 state.agent_session_id = selected
                 state.agent_messages = detail["messages"]
+                last_answer = next((item for item in reversed(detail["messages"]) if item["role"] == "assistant"), {})
+                scope = last_answer.get("knowledge_scope")
+                if scope is not None:
+                    state.agent_filter_knowledge = scope.get("topic") is not None
+                    state.agent_knowledge_topic = scope.get("topic")
                 for key in ("agent_pending_request", "agent_error", "agent_context"):
                     state.pop(key, None)
                 state.active_page = "agent"
                 st.rerun()
-            for message in detail["messages"]:
+            for index, message in enumerate(detail["messages"]):
                 with st.chat_message(message["role"]):
                     st.markdown(message["content"])
+                    if message.get("knowledge_sources"):
+                        render_knowledge_sources(base, message["knowledge_sources"], f"history_{selected}_{index}")
+                    render_agent_trace(message)
             confirmed = st.checkbox("确认删除这段对话及其消息", key="delete_confirm_" + selected)
             if st.button("删除对话", disabled=not confirmed):
                 api.request(base, "DELETE", "/api/agent/sessions/" + selected)

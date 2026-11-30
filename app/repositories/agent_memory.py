@@ -45,6 +45,11 @@ class AgentMemory:
             session.busy = True
             return session_id, history, reset
 
+    def pending_plan(self, session_id):
+        with self._lock:
+            messages = self._items[session_id].messages
+            return deepcopy(messages[-1].additional_kwargs.get("pending_plan")) if messages else None
+
     def finish(self, session_id: str, context: tuple, messages: list | None):
         with self._lock:
             session = self._items[session_id]

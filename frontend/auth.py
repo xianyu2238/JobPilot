@@ -1,15 +1,18 @@
 """Login gate and account settings for the Streamlit server session."""
 
+import re
 import time
+from uuid import uuid4
 
 import streamlit as st
 
+from app.schemas.auth import SESSION_COOKIE
 from frontend import api_client as api
+from frontend.browser_session import browser_cookie
 
 
 def logout_state(message):
-    st.session_state.clear()
-    st.session_state.auth_flash = message
+    api.clear_auth_session(message)
     st.rerun()
 
 
@@ -34,6 +37,8 @@ def login_page(base):
                     st.session_state.auth_user = result["user"]
                     st.session_state.auth_token = result["access_token"]
                     st.session_state.auth_checked_at = time.monotonic()
+                    st.session_state.auth_cookie_checked = True
+                    st.session_state.auth_browser_action = ("POST", uuid4().hex)
                     st.rerun()
                 except api.APIError as exc:
                     st.error(str(exc))
@@ -56,7 +61,56 @@ def login_page(base):
                         st.error(str(exc))
 
 
+def restore_browser_session(base):
+    state = st.session_state
+    if state.get("auth_token") or state.get("auth_cookie_checked"):
+        return
+    state.auth_cookie_checked = True
+    token = st.context.cookies.get(SESSION_COOKIE)
+    if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{64}", token):
+        return
+    try:
+        user = api.request(
+            base, "GET", "/api/auth/me", headers={"Authorization": "Bearer " + token},
+            recover_session=True,
+        )
+    except api.APIError as exc:
+        if exc.code in {"AUTH_REQUIRED", "AUTH_EXPIRED"}:
+            api.clear_auth_session("登录已失效，请重新登录。")
+        else:
+            state.auth_cookie_checked = False
+            st.error(str(exc))
+            if st.button("重试恢复登录"):
+                st.rerun()
+            st.stop()
+    else:
+        state.auth_user = user
+        state.auth_token = token
+        state.auth_checked_at = time.monotonic()
+
+
+def sync_browser_session(base):
+    state = st.session_state
+    action = state.get("auth_browser_action")
+    if not action:
+        return
+    method, action_id = action
+    data = {"id": action_id, "method": method, "url": base.rstrip("/") + "/api/auth/browser-session"}
+    if method == "POST":
+        data["token"] = state.auth_token
+    result = browser_cookie(data=data, key="auth_browser_bridge", on_complete_change=lambda: None)
+    if result.complete and result.complete.get("id") == action_id:
+        state.pop("auth_browser_action", None)
+        if method == "POST" and not result.complete["ok"]:
+            st.warning("浏览器未能保存登录状态，刷新后可能需要重新登录。")
+    elif method == "POST" and isinstance(st.context.headers.get("Sec-WebSocket-Key"), str):
+        st.info("正在保存登录状态…")
+        st.stop()
+
+
 def require_login(base):
+    restore_browser_session(base)
+    sync_browser_session(base)
     state = st.session_state
     if not state.get("auth_user") or not state.get("auth_token"):
         login_page(base)

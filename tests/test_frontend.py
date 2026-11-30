@@ -37,7 +37,7 @@ def test_agent_chat_navigation_messages_and_reset(monkeypatch):
     assert not page.exception
     assert len(page.chat_message) == 2
     assert calls[0][2]["json"] == {
-        "message": "帮我分析岗位要求", "jd_text": "",
+        "message": "帮我分析岗位要求", "jd_text": "", "knowledge_topic": None,
     }
     page.button(key="nav_workspace").click().run()
     assert any(title.value == "个人信息" for title in page.title)

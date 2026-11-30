@@ -53,3 +53,6 @@ class PasswordInput(BaseModel):
     model_config = ConfigDict(extra="forbid")
     current_password: SecretStr = Field(min_length=8, max_length=128)
     new_password: SecretStr = Field(min_length=8, max_length=128)
+
+
+SESSION_COOKIE = "jobpilot_session"

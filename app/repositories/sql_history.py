@@ -10,6 +10,7 @@ from sqlalchemy import delete, or_, select, update
 
 from app.core.errors import AppError
 from app.models.base import utc_now
+from app.models.knowledge import KnowledgeDocument
 from app.models.persistence import Analysis, ChatMessage, ChatSession, Job, Resume
 
 
@@ -66,11 +67,23 @@ class HistoryRepository:
             # Most recent page, displayed in chronological order.
             messages = list(session.scalars(select(ChatMessage).where(ChatMessage.session_id == session_id, ChatMessage.user_id == self.user_id)
                 .order_by(ChatMessage.sequence.desc()).offset(offset).limit(limit)))
-            return {"id": row.id, "title": row.title, "messages": [
-                {"role": item.role, "content": item.content,
-                 **{key: value for key, value in item.details.items() if key != "context_epoch"}}
-                for item in reversed(messages)
-            ]}
+            documents = {source["document_id"] for item in messages
+                         for source in item.details.get("knowledge_sources", [])}
+            active = set(session.scalars(select(KnowledgeDocument.id).where(
+                KnowledgeDocument.user_id == self.user_id, KnowledgeDocument.status == "ready",
+                KnowledgeDocument.id.in_(documents),
+            ))) if documents else set()
+
+            result = []
+            for item in reversed(messages):
+                details = {key: value for key, value in item.details.items() if key not in {"context_epoch", "pending_plan"}}
+                if "knowledge_sources" in details:
+                    details["knowledge_sources"] = [
+                        {**source, "available": source["document_id"] in active}
+                        for source in details["knowledge_sources"]
+                    ]
+                result.append({"role": item.role, "content": item.content, **details})
+            return {"id": row.id, "title": row.title, "messages": result}
 
     def analyses(self, q="", offset=0, limit=20, since=None, until=None):
         with self.db.transaction() as session:
@@ -127,6 +140,13 @@ class AgentSessions:
                 reset, epoch, history = False, uuid4().hex, []
             self.leases[row.id] = (token, epoch)
             return row.id, history, reset
+
+    def pending_plan(self, session_id):
+        with self.db.transaction() as session:
+            details = session.scalar(select(ChatMessage.details).where(
+                ChatMessage.session_id == session_id, ChatMessage.user_id == self.user_id, ChatMessage.role == "assistant",
+            ).order_by(ChatMessage.sequence.desc()).limit(1))
+            return details.get("pending_plan") if details else None
 
     def finish(self, session_id, context, messages):
         token, epoch = self.leases.pop(session_id)
