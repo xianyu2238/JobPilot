@@ -4,6 +4,7 @@ import streamlit as st
 
 from frontend import api_client as api
 from frontend.agent_trace import render_agent_trace
+from frontend.boss_connection import boss_prompt_resolved
 from frontend.advice_results import render_advice_results
 from frontend.knowledge_sources import render_knowledge_sources
 
@@ -41,12 +42,18 @@ def history_page(base):
                     state.pop(key, None)
                 state.active_page = "agent"
                 st.rerun()
-            for index, message in enumerate(detail["messages"]):
+            messages = detail["messages"]
+            for index, message in enumerate(messages):
+                following = messages[index + 1] if index + 1 < len(messages) else {}
+                resolved = boss_prompt_resolved(message, following)
                 with st.chat_message(message["role"]):
-                    st.markdown(message["content"])
+                    if resolved:
+                        st.caption("已连接 BOSS 直聘，原查询已继续。")
+                    else:
+                        st.markdown(message["content"])
                     if message.get("knowledge_sources"):
                         render_knowledge_sources(base, message["knowledge_sources"], f"history_{selected}_{index}")
-                    render_agent_trace(message)
+                    render_agent_trace(message, resolved_boss=resolved)
             confirmed = st.checkbox("确认删除这段对话及其消息", key="delete_confirm_" + selected)
             if st.button("删除对话", disabled=not confirmed):
                 api.request(base, "DELETE", "/api/agent/sessions/" + selected)

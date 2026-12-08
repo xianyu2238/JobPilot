@@ -19,8 +19,9 @@ def response_timeout(generation: bool = False, agent: bool = False) -> float:
 
 
 class APIError(Exception):
-    def __init__(self, message: str, code: str = "", request_id: str = ""):
+    def __init__(self, message: str, code: str = "", request_id: str = "", *, trace_id="", trace_url=""):
         self.code, self.request_id = code, request_id
+        self.trace_id, self.trace_url = trace_id, trace_url
         super().__init__(message)
 
 
@@ -44,6 +45,13 @@ def request(base: str, method: str, path: str, *, recover_session=False, **kwarg
         # Do not send localhost requests through an operating-system proxy.
         with httpx.Client(timeout=httpx.Timeout(response_timeout(path.endswith("/generate"), path == "/api/agent/chat"), connect=5), trust_env=False) as client:
             response = client.request(method, base.rstrip("/") + path, **kwargs)
+            receipt = response.headers.get("X-Trace-Receipt")
+            if receipt and in_page and st.session_state.get("auth_token"):
+                try:
+                    client.post(base.rstrip("/") + "/api/agent/trace-receipt", json={"token": receipt},
+                                headers={"Authorization": "Bearer " + st.session_state.auth_token}, timeout=0.8)
+                except httpx.RequestError:
+                    pass
     except httpx.RequestError:
         raise APIError("无法连接后端或请求超时。请确认后端已启动；解析可能仍在处理，请勿连续重复提交。") from None
     if response.is_error:
@@ -56,7 +64,8 @@ def request(base: str, method: str, path: str, *, recover_session=False, **kwarg
         if in_page and not recover_session and code in {"AUTH_REQUIRED", "AUTH_EXPIRED"}:
             clear_auth_session("登录已失效，请重新登录。")
             st.rerun()
-        raise APIError(message, code, response.headers.get("X-Request-ID", ""))
+        raise APIError(message, code, response.headers.get("X-Request-ID", ""),
+                       trace_id=response.headers.get("X-Trace-ID", ""), trace_url=response.headers.get("X-Trace-URL", ""))
     if response.status_code == 204:
         return None
     is_json = response.headers.get("content-type", "").startswith("application/json")

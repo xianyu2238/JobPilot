@@ -5,8 +5,9 @@ from typing import Literal
 from pydantic import Field
 
 from app.schemas.business import Schema
-from app.schemas.jobs import JobCard
+from app.schemas.jobs import BossSearchInput, JobCard
 from app.schemas.advice import AdviceResult
+from app.schemas.interview import InterviewOffer
 
 
 class KnowledgeScope(Schema):
@@ -20,10 +21,14 @@ class KnowledgeSource(Schema):
     section_path: list[str]
     page_start: int | None
     page_end: int | None
+    line_start: int | None = None
+    line_end: int | None = None
     excerpt: str
     parent_excerpt: str | None = None
     parent_page_start: int | None = None
     parent_page_end: int | None = None
+    parent_line_start: int | None = None
+    parent_line_end: int | None = None
     available: bool = True
 
 
@@ -43,6 +48,7 @@ class ToolStep(Schema):
     summary: str
     duration_ms: int = Field(ge=0)
     code: str | None = None
+    boss_query: BossSearchInput | None = None
 
 
 class IntentTrace(Schema):
@@ -63,6 +69,8 @@ class PlanStep(Schema):
 class AgentResponse(Schema):
     session_id: str
     answer: str
+    trace_id: str | None = None
+    trace_url: str | None = None
     tool_steps: list[ToolStep] = Field(default_factory=list)
     context_reset: bool = False
     job_cards: list[JobCard] = Field(default_factory=list, max_length=3)
@@ -71,3 +79,4 @@ class AgentResponse(Schema):
     intent_trace: list[IntentTrace] = Field(default_factory=list)
     plan: list[PlanStep] = Field(default_factory=list)
     pending_clarification: str | None = None
+    interview_offer: InterviewOffer | None = None

@@ -155,20 +155,51 @@ def test_agent_job_cards_render_source_data_and_persist_without_refetch(monkeypa
     assert len(calls) == 1
 
 
-def test_agent_access_failure_shows_connection_help_without_cards(monkeypatch):
+def test_agent_connection_continues_original_query_without_duplicate_message(monkeypatch):
     import frontend.agent_chat as chat
+    import frontend.boss_connection as boss
+
+    query = {"keyword": "后端", "city": "上海", "job_type": "fulltime"}
+    status = {"state": "disconnected", "connected": False, "operation_id": None, "code": None, "message": None}
+    resumed = []
 
     def respond(*args, **kwargs):
         return {"session_id": "chat_blocked", "answer": "请先完成安全验证。", "job_cards": [],
-                "tool_steps": [{"tool": "search_boss_jobs", "status": "error", "summary": "需要验证", "duration_ms": 10, "code": "BOSS_LOGIN_REQUIRED"}]}
+                "tool_steps": [{"tool": "search_boss_jobs", "status": "error", "summary": "需要验证", "duration_ms": 10,
+                                "code": "BOSS_LOGIN_REQUIRED", "boss_query": query}]}
+
+    def connection_request(_base, method, path, **kwargs):
+        if method == "GET":
+            assert path == boss.PATH
+        elif path == boss.PATH:
+            assert kwargs["json"] == query
+            status.update(state="waiting", operation_id="test-operation")
+        elif path.endswith("/confirm"):
+            status.update(state="connected", connected=True)
+        else:
+            assert path == "/api/agent/sessions/chat_blocked/boss/resume"
+            resumed.append(kwargs["json"])
+            return {"answer": "已继续岗位查询。", "tool_steps": [], "job_cards": []}
+        return dict(status)
+
     monkeypatch.setattr(chat, "request", respond)
+    monkeypatch.setattr(boss, "request", connection_request)
     page = authenticated_page()
     page.button(key="nav_agent").click().run()
     page.chat_input[0].set_value("上海后端全职").run()
     assert not page.exception
     assert not page.metric
-    assert any(item.label == "连接 BOSS直聘" for item in page.expander)
-    assert any("boss_browser.py login" in item.value for item in page.code)
+    page.button(key="boss_connect").click().run()
+    assert page.button(key="boss_cancel")
+    assert page.chat_input[0].proto.disabled
+    page.button(key="boss_confirm").click().run()
+    assert not page.exception
+    assert resumed == [query]
+    assert [message["role"] for message in page.session_state.agent_messages] == ["user", "assistant", "assistant"]
+    assert not page.chat_input[0].proto.disabled
+    assert not any("请先完成安全验证" in item.value for item in page.markdown)
+    assert not any("需要验证" in item.value for item in page.text)
+    assert any("原查询已继续" in item.value for item in page.caption)
 
 
 def test_profile_autosave_then_both_advice_tools_render_in_chat(monkeypatch, client, application):

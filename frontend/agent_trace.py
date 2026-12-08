@@ -6,13 +6,24 @@ import streamlit as st
 STATUS = {"completed": "已完成", "needs_input": "待补充信息", "failed": "失败", "skipped": "已跳过"}
 
 
-def render_agent_trace(message):
+def render_trace_link(trace_id, trace_url):
+    if trace_url:
+        st.link_button("在 Langfuse 查看 Trace", trace_url)
+    if trace_id:
+        st.caption("Trace ID " + trace_id)
+
+
+def render_agent_trace(message, *, resolved_boss=False):
     intents = message.get("intent_trace") or []
     plan = message.get("plan") or []
     tool_steps = message.get("tool_steps") or []
-    if not (intents or plan or tool_steps):
+    if resolved_boss:
+        plan = [item for item in plan if item["intent"] != "job_search"]
+        tool_steps = [step for step in tool_steps if not step.get("boss_query")]
+    if not (intents or plan or tool_steps or message.get("trace_id")):
         return
     with st.expander("工具执行记录"):
+        render_trace_link(message.get("trace_id"), message.get("trace_url"))
         if intents:
             st.markdown("**意图识别**")
             for item in intents:

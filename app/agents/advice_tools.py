@@ -8,6 +8,7 @@ from langchain_core.tools import tool
 
 from app.agents.tools import require_resume
 from app.core.errors import AppError
+from app.core.telemetry import record_error, state_change
 from app.schemas.advice import AdviceInput, AdviceResult
 from app.schemas.jobs import JobCard
 from app.services.document_service import compact
@@ -46,6 +47,8 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
             body = AdviceInput(jd_text=jd_text, job_index=job_index, target_role=target_role)
             resume = require_resume(store, resume_id, revision)
             description, label, basis, source_url = target(body)
+            state_change("advice_input", advice_kind=kind, job_index=body.job_index,
+                         resume_revision=resume.revision, target_basis=basis)
             key = (resume.revision, description, basis)
             if key not in tasks:
                 tasks[key] = asyncio.create_task(asyncio.to_thread(
@@ -71,7 +74,8 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
             return json.dumps({"ok": True, **artifact}, ensure_ascii=False), artifact
         except AppError as exc:
             return json.dumps({"ok": False, "code": exc.code, "message": exc.message}, ensure_ascii=False), None
-        except Exception:
+        except Exception as exc:
+            record_error("ADVICE_FAILED", stage="advice_tool", exception=exc, unexpected=True)
             logger.error("advice_tool_failed kind=%s", kind)
             return json.dumps({"ok": False, "code": "ADVICE_FAILED", "message": "建议生成失败，请核对已保存的个人信息和目标岗位后重试。"}, ensure_ascii=False), None
 

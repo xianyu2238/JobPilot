@@ -3,7 +3,8 @@
 from dataclasses import asdict
 import re
 
-from app.agents.planner import CARD_NUMBER, REFERENCE, Task, job_filters, missing_job_fields, supplied_jd
+from app.agents.job_search_agent import job_filters, missing_job_fields
+from app.agents.planner import CARD_NUMBER, REFERENCE, Task, supplied_jd
 from app.services.boss_service import CITIES
 
 

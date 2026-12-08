@@ -11,7 +11,7 @@ from typing import Literal
 
 from pydantic import Field
 
-from app.agents.knowledge import FOLLOW_UP, GREETING, REQUEST
+from app.agents.interview_coach_agent import FOLLOW_UP, GREETING, REQUEST
 from app.core.embeddings import EmbeddingClient, is_local_endpoint
 from app.core.errors import AppError
 from app.schemas.business import Schema

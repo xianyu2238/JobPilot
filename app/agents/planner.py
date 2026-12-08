@@ -1,4 +1,4 @@
-"""Build and execute bounded plans over the existing Agent tools."""
+"""Build and execute bounded plans by delegating steps to specialist agents."""
 
 from dataclasses import dataclass, field
 import json
@@ -10,14 +10,14 @@ from typing import TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
-from app.agents.advice_tools import make_advice_tools
+from app.agents.career_agent import CareerAgent
 from app.agents.intent import LABELS
-from app.agents.knowledge import knowledge_turn
-from app.agents.tools import make_read_resume, make_search_boss_jobs
+from app.agents.interview_coach_agent import InterviewCoachAgent
+from app.agents.job_search_agent import JobSearchAgent, job_arguments
 from app.core.errors import AppError
+from app.core.telemetry import observe, record_error, set_fields, span_error, state_change
 from app.schemas.agent import KnowledgeSource
-from app.schemas.jobs import BossSearchInput
-from app.services.boss_service import CITIES
+from app.schemas.jobs import BOSS_CONTINUABLE_ERRORS, BossSearchInput
 
 
 logger = logging.getLogger("jobpilot.planner")
@@ -49,33 +49,6 @@ class Execution(TypedDict):
     advice_results: list
     knowledge_sources: list
     new_job_search: bool
-
-
-def job_filters(phrase):
-    cities = [city for city in CITIES if city in phrase]
-    internship, fulltime = "实习" in phrase, "全职" in phrase
-    filters = {"city": cities[0]} if len(cities) == 1 else {}
-    if internship != fulltime:
-        filters["job_type"] = "internship" if internship else "fulltime"
-    return filters
-
-
-def missing_job_fields(args):
-    labels = {"city": "城市（或全国）", "job_type": "全职还是实习", "keyword": "岗位方向"}
-    missing = [label for field, label in labels.items() if field not in args]
-    return "请补充" + "、".join(missing) + "。" if missing else ""
-
-
-def job_arguments(phrase):
-    args = job_filters(phrase)
-    keyword = phrase
-    for city in CITIES:
-        keyword = keyword.replace(city + "市", "").replace(city, "")
-    keyword = re.sub(r"^(?:请|先|帮我|给我|在|通过|BOSS直聘|BOSS|[\s，,])*(?:搜索|搜|找|查找|查一下|查|检索)?\s*", "", keyword, flags=re.I)
-    keyword = re.sub(r"(?:全职|日常实习|暑期实习|实习生|实习|岗位|职位|招聘|的薪资|薪资|的待遇|待遇)", "", keyword).strip(" ，,。！？!?")
-    if keyword and len(keyword) <= 80:
-        args["keyword"] = keyword
-    return args, missing_job_fields(args)
 
 
 def supplied_jd(question):
@@ -168,17 +141,37 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
     saved = checkpoint or {}
     saved_steps = {step["id"]: step for step in saved.get("plan", [])}
     jobs_context = {"cards": saved.get("job_cards") or previous_jobs}
-    tools = {"resume_read": make_read_resume(store, body.resume_id, revision)}
-    if boss_service is not None:
-        tools["job_search"] = make_search_boss_jobs(boss_service)
-    advice = make_advice_tools(
+    career = CareerAgent(
         store, analysis_model, body.resume_id, revision, get_jobs=lambda: jobs_context["cards"],
         jd_context=body.jd_text, user_materials=[question], deadline=deadline,
     )
-    tools.update(zip(("resume_advice", "learning_plan"), advice, strict=True))
+    specialists = [career]
+    if boss_service is not None:
+        specialists.append(JobSearchAgent(boss_service))
+    owners = {tool.name: specialist for specialist in specialists for tool in specialist.tools}
 
     async def dispatch(state):
         task = tasks[len(state["progress"])]
+        with observe("agent.plan.step", step_id=task.id, intent=task.intent,
+                     tool_name=TOOLS[task.intent]) as observation:
+            result = await run_step(state, task)
+            status = result["progress"][-1]["status"]
+            set_fields(observation, step_status=status)
+            steps = result.get("tool_steps", [])
+            prior = saved_steps.get(task.id, {})
+            state_change("plan_step", step_id=task.id, intent=task.intent,
+                         state_before=prior.get("status", "pending"), state_after=status,
+                         dependency_steps=",".join(task.depends_on), waiting_for=task.waiting or None,
+                         job_count_before=len(state["job_cards"]),
+                         job_count_after=len(result.get("job_cards", state["job_cards"])),
+                         advice_count_before=len(state["advice_results"]),
+                         advice_count_after=len(result.get("advice_results", state["advice_results"])))
+            if status == "failed" and len(steps) > len(state["tool_steps"]):
+                span_error(observation, steps[-1].get("code"))
+                record_error(steps[-1].get("code"), stage="plan_step", step_id=task.id, tool_name=TOOLS[task.intent])
+            return result
+
+    async def run_step(state, task):
         outputs = dict(state["outputs"])
         progress, steps = list(state["progress"]), list(state["tool_steps"])
         job_cards, advice_results = list(state["job_cards"]), list(state["advice_results"])
@@ -207,6 +200,8 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                     index = args.get("job_index")
                     if index is None and len(cards) == 1:
                         index = 1
+                    state_change("job_reference", step_id=task.id, job_index=index, available_jobs=len(cards),
+                                 valid=bool(index is not None and 1 <= index <= len(cards)))
                     if index is None or not 1 <= index <= len(cards):
                         if not cards and dependencies:
                             raise AppError(409, "PLAN_JOB_NO_CARDS", "本轮没有取得岗位，请调整搜索条件。")
@@ -220,21 +215,22 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         terms = dependencies[0]["resume_terms"]
                         if terms:
                             query += "\n" + "、".join(terms[:6])
-                    answer, trace, found = await knowledge_turn(database, settings, user_id, query, scope, deadline)
+                    coach = InterviewCoachAgent(database, settings, user_id, scope, deadline)
+                    answer, trace, found = await coach.retrieve(query)
                     if trace[0]["status"] != "success":
                         raise AppError(422, trace[0]["code"], answer)
                     sources = found
                     summary = answer
                     outputs[task.id] = {}
                 else:
-                    if task.intent not in tools:
+                    name = TOOLS[task.intent]
+                    specialist = owners.get(name)
+                    if specialist is None:
                         raise AppError(503, "PLAN_TOOL_UNAVAILABLE", "相关工具目前不可用。")
                     if task.intent == "job_search":
                         args = BossSearchInput.model_validate(args).model_dump()
                         new_job_search = True
-                    response = await tools[task.intent].ainvoke({
-                        "type": "tool_call", "id": f"planned-{task.id}", "name": TOOLS[task.intent], "args": args,
-                    })
+                    response = await specialist.run({"id": f"planned-{task.id}", "name": name, "args": args})
                     data = json.loads(response.content)
                     if response.status != "success" or not data.get("ok"):
                         raise AppError(422, data.get("code", "TOOL_FAILED"), data.get("message", "工具执行失败。"))
@@ -259,7 +255,10 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                     else:
                         advice_results.append(response.artifact)
                         outputs[task.id] = {}
-                        summary = f"已生成{LABELS[task.intent]}。"
+                        if data["resume_suggestions"] or data["learning_suggestions"]:
+                            summary = f"已生成{LABELS[task.intent]}。"
+                        else:
+                            summary = f"本次没有足够依据生成{LABELS[task.intent]}。"
             except AppError as exc:
                 task.waiting = {
                     "PLAN_JOB_REFERENCE_MISSING": "job_index", "RESUME_REQUIRED": "resume",
@@ -268,14 +267,17 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                 }.get(exc.code, "")
                 status = "needs_input" if task.waiting else "failed"
                 summary, code = exc.message, exc.code
-            except (ValidationError, ValueError, TypeError, KeyError):
+            except (ValidationError, ValueError, TypeError, KeyError) as exc:
                 status, summary, code = "failed", "任务参数或工具结果格式不正确，请核对后重试。", "PLAN_TOOL_INVALID"
+                record_error(code, stage="plan_step_validation", exception=exc)
                 logger.warning("planned_tool_invalid intent=%s", task.intent)
             steps.append({
                 "tool": TOOLS[task.intent], "status": "success" if status == "completed" else "error",
                 "summary": summary, "code": code,
                 "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
             })
+            if task.intent == "job_search" and code in BOSS_CONTINUABLE_ERRORS:
+                steps[-1]["boss_query"] = args
         progress.append(public_step(task, status, summary))
         return {
             "progress": progress, "tool_steps": steps, "outputs": outputs,

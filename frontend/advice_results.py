@@ -26,6 +26,8 @@ def render_advice_results(results):
                 st.caption("基于生成时已保存的个人信息")
             st.write(result.overview)
             if result.kind == "resume":
+                if not result.resume_suggestions:
+                    st.info("本次没有可依据现有材料核实的简历修改建议。")
                 for index, item in enumerate(result.resume_suggestions, start=1):
                     st.markdown(f"**{index}. {item.target}** · {item.priority}优先级")
                     st.write(item.reason)
@@ -34,11 +36,14 @@ def render_advice_results(results):
                         if item.original_quote:
                             st.caption("个人信息依据")
                             st.text(item.original_quote)
-                        st.caption("目标岗位依据" if result.basis != "role" else "通用方向")
-                        st.text(item.jd_quote)
+                        if item.jd_quote:
+                            st.caption("目标岗位依据" if result.basis != "role" else "通用方向")
+                            st.text(item.jd_quote)
+                        else:
+                            st.caption("岗位原文引用未核实")
             else:
                 if not result.learning_suggestions:
-                    st.info("当前未发现明确的新增学习项，可先巩固已有经验。")
+                    st.info("本次没有可依据现有材料核实的学习建议。")
                 for index, item in enumerate(result.learning_suggestions, start=1):
                     st.markdown(f"**{index}. {item.topic}** · {item.priority}优先级")
                     st.write(item.task)

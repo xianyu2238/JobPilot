@@ -16,11 +16,19 @@ from frontend.resume_generation import render_generation
 from frontend.auth import require_login, account_page, logout_state
 from frontend.history import history_page
 from frontend.knowledge import knowledge_page
+from frontend.interview import interview_popup, interview_records, sync_completed_interview
+from frontend.interview_window import listen_for_completion
 
-st.set_page_config(page_title="JobPilot · 求职助手", page_icon="🧭", layout="wide")
+interview_window_id = st.query_params.get("interview_window")
+st.set_page_config(page_title="JobPilot · 模拟面试" if interview_window_id is not None else "JobPilot · 求职助手",
+                   page_icon="🧭", layout="centered" if interview_window_id is not None else "wide",
+                   initial_sidebar_state="collapsed" if interview_window_id is not None else "auto")
 local_config = dotenv_values(Path(__file__).resolve().parents[1] / ".env")
 BASE = os.environ.get("JOBPILOT_API_BASE_URL", local_config.get("JOBPILOT_API_BASE_URL") or "http://127.0.0.1:8000")
 require_login(BASE)
+if interview_window_id is not None:
+    interview_popup(BASE, interview_window_id)
+    st.stop()
 state = st.session_state
 for key, value in {"resume": None, "epoch": 0, "editor_dirty": False,
                    "pending_structure": False, "active_page": "workspace"}.items():
@@ -61,11 +69,14 @@ if not state.get("profile_loaded"):
             st.rerun()
         st.stop()
 
+sync_completed_interview(BASE, listen_for_completion())
+
 with st.sidebar:
     st.title("🧭 JobPilot")
     st.caption("当前用户：" + state.auth_user["display_name"])
     st.caption("把经历说清楚，把下一步想明白")
-    for page_key, label in [("workspace", "个人信息"), ("agent", "Agent 助手"), ("knowledge", "知识库"), ("history", "历史记录"), ("account", "账户设置")]:
+    for page_key, label in [("workspace", "个人信息"), ("agent", "Agent 助手"), ("interview_records", "面试记录"),
+                            ("knowledge", "知识库"), ("history", "历史记录"), ("account", "账户设置")]:
         if st.button(label, key="nav_" + page_key, type="primary" if state.active_page == page_key else "secondary", width="stretch"):
             state.active_page = page_key
             st.rerun()
@@ -84,6 +95,9 @@ if state.active_page != "workspace":
             state[key] = state[key]
 if state.active_page == "agent":
     render_agent_chat(BASE)
+    st.stop()
+if state.active_page == "interview_records":
+    interview_records(BASE)
     st.stop()
 if state.active_page == "knowledge":
     knowledge_page(BASE)

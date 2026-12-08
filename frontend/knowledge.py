@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 import streamlit as st
 
 from frontend import api_client as api
+from frontend.knowledge_sources import line_label
 
 
 STATUS = {"ready": "已就绪", "processing": "处理中", "pending": "待处理", "failed": "失败"}
@@ -65,34 +66,34 @@ def render_summary(counts):
 
 def render_upload(base, max_mb, max_pages, job_topics):
     state = st.session_state
-    with st.expander("导入 PDF", icon=":material/upload_file:"):
-        st.caption(f"可一次选择多份带文字层的 PDF，每份最多 {max_mb} MiB、{max_pages} 页。文件通过本机向量服务处理。")
+    with st.expander("导入资料", icon=":material/upload_file:"):
+        st.caption(f"可一次选择多份 PDF 或 UTF-8 Markdown（.md），每份最多 {max_mb} MiB。PDF 需有文字层，最多 {max_pages} 页。")
         topic = st.selectbox(
             "岗位主题", [None, *job_topics], format_func=lambda value: value or "未分类",
-            key="kb_upload_topic", help="本次选择的 PDF 均归入同一岗位，可在资料列表中逐份调整。",
+            key="kb_upload_topic", help="本次选择的资料均归入同一岗位，可在资料列表中逐份调整。",
         )
         uploader_key = f"kb_upload_{state.get('kb_upload_epoch', 0)}"
         files = st.file_uploader(
-            "选择 PDF 文件", type=["pdf"], accept_multiple_files=True, key=uploader_key,
+            "选择 PDF 或 Markdown 文件", type=["pdf", "md"], accept_multiple_files=True, key=uploader_key,
             max_upload_size=max_mb,
         )
         if st.button("开始导入", type="primary", disabled=not files, key="kb_import"):
             progress = st.progress(0, text="正在导入资料…")
             results, failures, added = [], 0, 0
-            for index, pdf in enumerate(files, 1):
+            for index, file in enumerate(files, 1):
                 progress.progress((index - 1) / len(files), text=f"正在处理第 {index} 份，共 {len(files)} 份…")
                 try:
                     result = api.request(base, "POST", ENDPOINT, data={"topic": topic} if topic else None, files={
-                        "file": (pdf.name, pdf.getvalue(), "application/pdf"),
+                        "file": (file.name, file.getvalue(), file.type or "application/octet-stream"),
                     })
                     if result["status"] == "duplicate":
-                        results.append((pdf.name, "已入库，已跳过"))
+                        results.append((file.name, "已入库，已跳过"))
                     else:
                         added += 1
-                        results.append((pdf.name, f"导入成功 · {result['chunk_count']} 个分块"))
+                        results.append((file.name, f"导入成功 · {result['chunk_count']} 个分块"))
                 except api.APIError as exc:
                     failures += 1
-                    results.append((pdf.name, "失败 · " + str(exc)))
+                    results.append((file.name, "失败 · " + str(exc)))
             state.kb_upload_results = results
             if not failures:
                 state.kb_upload_epoch = state.get("kb_upload_epoch", 0) + 1
@@ -109,6 +110,12 @@ def render_upload(base, max_mb, max_pages, job_topics):
                 st.text(f"{filename} · {message}")
 
 
+def source_length(document):
+    if document.get("media_type") == "text/markdown":
+        return f"{document.get('line_count') or 0} 行"
+    return f"{document['page_count']} 页"
+
+
 def render_document(base, document_id):
     endpoint = f"{ENDPOINT}/{document_id}"
     detail = api.request(base, "GET", endpoint)
@@ -117,7 +124,7 @@ def render_document(base, document_id):
         st.caption(" · ".join((
             STATUS.get(detail["status"], detail["status"]),
             detail["topic"] or "未分类",
-            f"{detail['page_count']} 页",
+            source_length(detail),
             f"{detail['chunk_count']} 个分块",
         )))
         error = detail["error"] or (detail["job"] or {}).get("error")
@@ -137,7 +144,20 @@ def render_document(base, document_id):
             info.text(" / ".join(summary))
         if download.button("获取原始文件", key=f"kb_fetch_{document_id}", icon=":material/download:"):
             data = api.request(base, "GET", endpoint + "/original")
-            download.download_button("保存到本机", data=data, file_name=detail["filename"], on_click="ignore")
+            download.download_button("保存到本机", data=data, file_name=detail["filename"],
+                                     mime=detail.get("media_type"), on_click="ignore")
+
+        if detail.get("media_type") == "text/markdown":
+            if not detail.get("line_count"):
+                st.info("这份资料暂无可查看的原文。")
+                return
+            start = st.number_input("原文起始行", min_value=1, max_value=detail["line_count"],
+                                    key=f"kb_source_line_{document_id}")
+            source = api.request(base, "GET", endpoint + "/text", params={"start": start})
+            st.caption(line_label(source["line_start"], source["line_end"]))
+            st.text_area("Markdown 原文", source["text"], height=250, disabled=True,
+                         key=f"kb_markdown_{document_id}_{start}")
+            return
 
         pages = {page["number"]: page["status"] for page in detail["pages"]}
         if not pages:
@@ -167,7 +187,7 @@ def render_catalog(base, rows, job_topics, total):
         save = actions.form_submit_button("保存修改", key="kb_save_changes", type="primary", width="stretch")
         height = min(500, 48 + 57 * len(rows))
         with st.container(key="kb_document_rows", height=height, border=False):
-            headers = ("文件名", "岗位主题", "状态", "页数 / 分块", "入库时间（北京）", "原文")
+            headers = ("文件名", "岗位主题", "状态", "原文长度 / 分块", "入库时间（北京）", "原文")
             for column, label in zip(st.columns(widths), headers, strict=True):
                 column.caption(label)
             for row in rows:
@@ -185,7 +205,7 @@ def render_catalog(base, rows, job_topics, total):
                     key=f"kb_edit_topic_{document_id}_{generation}", label_visibility="collapsed",
                 )
                 columns[2].caption(STATUS.get(row["status"], row["status"]))
-                columns[3].caption(f"{row['page_count']} 页 / {row['chunk_count']} 块")
+                columns[3].caption(f"{source_length(row)} / {row['chunk_count']} 块")
                 columns[4].caption(local_time(row["indexed_at"]))
                 if columns[5].form_submit_button("详情", key=f"kb_open_{document_id}", type="tertiary"):
                     st.session_state.kb_detail_id = document_id
@@ -211,7 +231,7 @@ def knowledge_page(base):
     st.html(STYLE)
     with st.container(key="kb_hero"):
         st.title("知识库")
-        st.markdown("查找面试资料，查看入库状态与逐页原文。")
+        st.markdown("查找面试资料，查看入库状态与原文。")
 
     state = st.session_state
     try:

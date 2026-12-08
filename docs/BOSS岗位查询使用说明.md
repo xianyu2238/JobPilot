@@ -12,7 +12,13 @@
 .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
 ```
 
-默认采集器为 DrissionPage，Windows 优先使用已安装的 Chrome，其次为 Edge，无需另外下载浏览器。在本机终端执行登录助手：
+默认采集器为 DrissionPage，Windows 优先使用已安装的 Chrome，其次为 Edge。
+
+1. 在「Agent 助手」输入岗位条件。首次查询或需要重新登录时，点击「连接 BOSS 直聘」。
+2. 在弹出的专用窗口里，于 BOSS 官方页面扫码或用手机号登录，并完成网站要求的验证。若 JobPilot 仍显示等待，点击「我已登录，检查连接」。
+3. 检查成功后窗口自动关闭，原对话会继续查询。可在「账户设置」重新连接或断开连接。断开连接会清除该 JobPilot 账号在本机保存的 BOSS 浏览器配置。
+
+这项功能适用于本机运行的 JobPilot。不同 JobPilot 账号各自保存专用的浏览器配置。以下命令供开发人员单独排查浏览器连接，使用独立于页面账号的 CLI 配置：
 
 ```powershell
 .\.venv\Scripts\python.exe scripts/boss_browser.py login
@@ -20,7 +26,7 @@
 
 在打开的专用浏览器中自行登录、完成网站验证，并确认能正常查看目标职位列表。不要提前关闭浏览器；回到终端按 Enter 验证已收到真实职位响应，程序会关闭窗口。也可以追加 `--auto-save`，列表响应出现后自动完成，无需按 Enter。账号密码只在网站中输入。
 
-浏览器配置默认保存在 `data/boss/browser_profile/`，完整保留站点登录状态；`data/` 已被 Git 忽略，不要分享该目录。采集不读取日常浏览器的个人配置。若此前通过 Playwright 登录助手保存过 `data/boss/storage_state.json`，其中的 BOSS Cookie 会一次性迁移，避免覆盖专用配置里更新的状态。浏览器配置通过文件锁保护，登录助手运行期间其他采集请求会提示忙。登录或验证失效后需重新执行助手，持久配置不保证网站不再要求验证。
+CLI 浏览器配置默认保存在 `data/boss/browser_profile/`，页面账号的配置位于其中的 `accounts/` 目录。`data/` 已被 Git 忽略，请保留在本机。旧 Playwright 会话仅可迁移到 CLI 配置。浏览器配置通过文件锁保护，同一个专用配置在登录和查询之间互斥。
 
 仅在选择旧 Playwright 采集器时，如需使用其自带 Chromium，在 `.env` 设置 `JOBPILOT_BOSS_COLLECTOR=playwright`、`JOBPILOT_BOSS_BROWSER_CHANNEL=`，再运行：
 

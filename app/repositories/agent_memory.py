@@ -40,6 +40,8 @@ class AgentMemory:
                     raise AppError(503, "AGENT_STORE_FULL", "临时对话已满，请稍后重试或清理旧对话。")
                 session_id = "chat_" + uuid4().hex
                 session = self._items[session_id] = ChatSession(context=context)
+            if context is None:
+                context = session.context
             reset = session.context != context
             history = [] if reset else deepcopy(session.messages)
             session.busy = True
@@ -50,11 +52,12 @@ class AgentMemory:
             messages = self._items[session_id].messages
             return deepcopy(messages[-1].additional_kwargs.get("pending_plan")) if messages else None
 
-    def finish(self, session_id: str, context: tuple, messages: list | None):
+    def finish(self, session_id: str, context: tuple | None, messages: list | None, *, new_messages=2):
         with self._lock:
             session = self._items[session_id]
             if messages is not None:
-                session.context = context
+                if context is not None:
+                    session.context = context
                 # Keep complete user/assistant turns; tool transcripts live only in a request.
                 session.messages = deepcopy(messages[-24:])
             session.touched, session.busy = time.monotonic(), False

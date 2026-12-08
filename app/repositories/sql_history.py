@@ -125,7 +125,7 @@ class AgentSessions:
                 if claimed.rowcount != 1:
                     raise AppError(409, "AGENT_SESSION_BUSY", "当前对话正在处理中，请等待完成。")
                 session.refresh(row)
-                reset = row.context[:-1] != normalized
+                reset = context is not None and row.context[:-1] != normalized
                 epoch = uuid4().hex if reset or not row.context else row.context[-1]
                 recent = list(session.scalars(select(ChatMessage).where(ChatMessage.session_id == row.id, ChatMessage.user_id == self.user_id)
                     .order_by(ChatMessage.sequence.desc()).limit(24)))
@@ -145,10 +145,11 @@ class AgentSessions:
         with self.db.transaction() as session:
             details = session.scalar(select(ChatMessage.details).where(
                 ChatMessage.session_id == session_id, ChatMessage.user_id == self.user_id, ChatMessage.role == "assistant",
+                ChatMessage.details["interview_result"].as_string().is_(None),
             ).order_by(ChatMessage.sequence.desc()).limit(1))
             return details.get("pending_plan") if details else None
 
-    def finish(self, session_id, context, messages):
+    def finish(self, session_id, context, messages, *, new_messages=2):
         token, epoch = self.leases.pop(session_id)
         with self.db.transaction() as session:
             # Compare-and-update prevents a late old worker from committing over a new lease.
@@ -159,13 +160,14 @@ class AgentSessions:
             row = session.get(ChatSession, session_id)
             if messages is not None:
                 last = session.scalar(select(ChatMessage.sequence).where(ChatMessage.session_id == session_id).order_by(ChatMessage.sequence.desc()).limit(1)) or 0
-                for sequence, message in enumerate(messages[-2:], last + 1):
+                for sequence, message in enumerate(messages[-new_messages:], last + 1):
                     session.add(ChatMessage(session_id=session_id, user_id=self.user_id, sequence=sequence,
                         role="user" if isinstance(message, HumanMessage) else "assistant", content=message.content,
                         details={**message.additional_kwargs, "context_epoch": epoch}))
                 if last == 0:
                     row.title = messages[-2].content[:100]
-                row.context = json.loads(json.dumps(context)) + [epoch]
+                if context is not None:
+                    row.context = json.loads(json.dumps(context)) + [epoch]
                 row.updated_at = utc_now()
             elif not session.scalar(select(ChatMessage.id).where(ChatMessage.session_id == session_id).limit(1)):
                 session.delete(row)

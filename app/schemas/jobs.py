@@ -8,6 +8,11 @@ from pydantic import Field, field_validator
 
 from app.schemas.business import Schema
 
+BOSS_CONTINUABLE_ERRORS = {
+    "BOSS_CONNECT_REQUIRED", "BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED",
+    "BOSS_TIMEOUT", "BOSS_BROWSER_UNAVAILABLE", "BOSS_NAVIGATION_FAILED",
+}
+
 
 def canonical_job_url(value: str) -> str:
     url = urlsplit(value)

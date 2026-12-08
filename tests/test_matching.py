@@ -36,23 +36,35 @@ def test_direct_jd_analysis_uses_one_call_and_no_job_record(settings):
     assert "job_id" not in result.model_dump()
 
 
-@pytest.mark.parametrize("invalid", ["jd", "resume"])
-def test_analysis_rejects_invented_citations(settings, invalid):
+@pytest.mark.parametrize("invalid", ["jd", "resume", "both"])
+def test_analysis_keeps_only_advice_with_verified_evidence(settings, invalid):
     store = MemoryRepository()
     record = resume_record()
     store.add("resume", record)
+    calls = []
     def handler(request):
+        calls.append(request)
         result = fake_completion(request).json()
         data = json.loads(result["choices"][0]["message"]["content"])
         advice = data["resume_suggestions"][0]
-        if invalid == "jd":
+        advice["action"] = "unsupported action"
+        if invalid in {"jd", "both"}:
             advice["jd_quote"] = "invented requirement"
-        else:
+        if invalid in {"resume", "both"}:
             advice["source_ids"] = ["invented source"]
         result["choices"][0]["message"]["content"] = json.dumps(data)
         return httpx.Response(200, json=result)
-    with pytest.raises(AppError, match="LLM_OUTPUT_INVALID"):
-        MatchService(store, ModelClient(settings, httpx.MockTransport(handler))).analyze(record.response.resume_id, JD)
+    result = MatchService(store, ModelClient(settings, httpx.MockTransport(handler))).analyze(record.response.resume_id, JD)
+    assert len(calls) == 1
+    assert result.learning_suggestions[0].topic == "Redis"
+    assert any("引用未通过核验" in warning for warning in result.warnings)
+    if invalid == "both":
+        assert not result.resume_suggestions
+    else:
+        item = result.resume_suggestions[0]
+        assert (item.jd_quote is None) == (invalid == "jd")
+        assert (item.original_quote is None) == (invalid == "resume")
+        assert item.action != "unsupported action"
 
 
 def test_skill_names_are_not_substring_matches():

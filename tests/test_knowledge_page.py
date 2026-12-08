@@ -197,3 +197,111 @@ def test_pdf_upload_imports_only_into_the_signed_in_library(page_backend, persis
         document = session.get(KnowledgeDocument, result["id"])
         assert document.user_id == owner["user"]["id"]
         assert session.scalar(select(func.count()).select_from(KnowledgeChunk)) == 1
+
+
+def test_markdown_upload_indexes_headings_and_opens_original_lines(page_backend, persistent_app, monkeypatch):
+    from time import monotonic
+
+    from sqlalchemy import select
+
+    from app.models.knowledge import KnowledgeChunk
+    from app.schemas.agent import KnowledgeScope
+    from app.services.knowledge_search import search_knowledge
+
+    settings = persistent_app.state.settings
+    monkeypatch.setattr(settings, "embedding_base_url", "http://127.0.0.1:11435/v1")
+    monkeypatch.setattr(settings, "embedding_model", "bge-m3")
+    monkeypatch.setattr(settings, "embedding_dimensions", 1024)
+    monkeypatch.setattr(settings, "embedding_max_text_chars", 120)
+    indexed = []
+    vector = [1.0] + [0.0] * 1023
+
+    class Embedder:
+        def __init__(self, config):
+            self.settings = config
+
+        def configured(self):
+            return True
+
+        def embed_documents(self, texts):
+            indexed.extend(texts)
+            return [vector] * len(texts)
+
+        def embed_query(self, query, *, deadline):
+            return vector
+
+    monkeypatch.setattr("app.api.knowledge.EmbeddingClient", Embedder)
+    monkeypatch.setattr("app.services.knowledge_search.EmbeddingClient", Embedder)
+    route = "/api/knowledge/documents"
+    owner = account(page_backend)["user"]["id"]
+    markdown = (
+        "# 面试题\r\n\r\n## 1. LangGraph\r\n"
+        "正文中保留代码和行号。\r\n\r\n~~~python\r\n# 这行是 Python 注释\r\n~~~\r\n\r\n"
+        "事务隔离\r\n--------\r\n" + "事务" * 130 + "\r\n"
+    )
+    payload = markdown.encode("utf-8-sig")
+    for bad in (b"\xff\xfe", b"\x00binary", b" \n"):
+        response = page_backend.post(route, files={"file": ("invalid.md", bad, "text/markdown")})
+        assert response.json()["code"] == "KNOWLEDGE_IMPORT_FAILED"
+    assert not indexed
+
+    authorization = page_backend.headers.pop("Authorization")
+    page = new_page()
+    login(page)
+    page.button(key="nav_knowledge").click().run()
+    page.selectbox(key="kb_upload_topic").select("后端开发").run()
+    page.file_uploader[0].upload("题库.MD", payload, "text/markdown").run()
+    page.button(key="kb_import").click().run()
+    assert not page.exception, page.exception
+    assert any("导入成功" in item.value for item in page.text)
+
+    page_backend.headers["Authorization"] = authorization
+    document = page_backend.get(route).json()["documents"][0]
+    assert document["media_type"] == "text/markdown" and document["line_count"] == 12
+    assert document["page_count"] == 0 and document["topic"] == "后端开发"
+    document_id = document["id"]
+    detail = f"{route}/{document_id}"
+    assert page_backend.get(detail + "/original").content == payload
+    assert page_backend.get(detail + "/text", params={"start": 6, "limit": 3}).json() == {
+        "text": "~~~python\n# 这行是 Python 注释\n~~~", "line_start": 6, "line_end": 8,
+    }
+    page.button(key=f"kb_open_{document_id}").click().run()
+    assert not page.exception and page.text_area[0].value.startswith("# 面试题\n")
+    assert page_backend.patch(route, json=[{"id": document_id, "filename": "知识库题库"}]).status_code == 200
+    assert page_backend.get(detail).json()["filename"] == "知识库题库.md"
+    count = len(indexed)
+    assert page_backend.post(route, files={"file": ("renamed.md", payload, "text/markdown")}).json()["status"] == "duplicate"
+    assert len(indexed) == count
+    assert all(len(item) <= 120 for item in indexed)
+
+    database = persistent_app.state.database
+    with database.transaction() as session:
+        chunks = list(session.scalars(select(KnowledgeChunk).where(
+            KnowledgeChunk.document_id == document_id,
+        ).order_by(KnowledgeChunk.chunk_index)))
+        intro, parent, *children = chunks
+        assert intro.section_path == ["面试题", "1. LangGraph"] and intro.question_number == "1"
+        assert intro.source_regions == [{"line_start": 3, "line_end": 9}]
+        assert "# 这行是 Python 注释" in intro.content
+        assert parent.section_path == ["面试题", "事务隔离"] and parent.embedding is None
+        assert len(children) > 1 and all(child.parent_id == parent.id for child in children)
+        assert all(child.source_regions == [{"line_start": 12, "line_end": 12}] for child in children)
+
+    if database.engine.dialect.name == "postgresql":
+        status, sources = search_knowledge(database, settings, owner, "事务隔离", KnowledgeScope(), monotonic() + 5)
+        assert status == "matched"
+        assert {(source.line_start, source.line_end) for source in sources} == {(3, 9), (12, 12)}
+        assert all(source.page_start is None for source in sources)
+        assert next(source for source in sources if source.line_start == 12).parent_line_start == 10
+        page.button(key="nav_agent").click().run()
+        page.chat_input[0].set_value("请从我的知识库查找事务隔离").run()
+        assert not page.exception
+        assert any("第 3–9 行" in item.label for item in page.expander)
+        original = next(button for button in page.button if button.label == "查看 Markdown 原文")
+        original.click().run()
+        assert not page.exception
+        assert any("第 3–9 行" in item.value or "第 12 行" in item.value for item in page.caption)
+
+    account(page_backend, number=2)
+    assert page_backend.get(detail + "/text").status_code == 404
+    assert page_backend.get(detail + "/original").status_code == 404

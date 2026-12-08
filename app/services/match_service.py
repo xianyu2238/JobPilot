@@ -4,6 +4,7 @@ import json
 
 from app.core.errors import AppError
 from app.core.llm import ModelClient
+from app.core.telemetry import corrected, deviation, record_error, state_change
 from app.repositories.memory import MemoryRepository
 from app.schemas.business import EditAdvice, Evidence, MatchDraft, MatchResponse
 from app.services.document_service import compact, normalize_text
@@ -46,31 +47,32 @@ class MatchService:
                         seen.add(key)
                         sources[f"r{len(sources) + 1}"] = evidence
 
-        def validate(draft: MatchDraft) -> None:
-            for advice in draft.resume_suggestions + draft.learning_suggestions:
-                if compact(advice.jd_quote) not in compact(text):
-                    raise ValueError("unsupported JD citation")
-            for advice in draft.resume_suggestions:
-                if any(key not in sources for key in advice.source_ids):
-                    raise ValueError("unknown resume source ID")
-
         draft = self.model.extract(
             MatchDraft, INSTRUCTIONS + ("\n本次输入仅为目标岗位名称。只能生成该方向的通用建议，不能声称企业明确要求某技能；jd_quote 只能引用目标方向原文，不编造JD。" if general_role else ""),
             hide_contacts(json.dumps({
                 "jd_text": text, "resume": resume.parsed_data.model_dump(),
                 "resume_warnings": resume.warnings,
                 "sources": [{"id": key, "page": value.page, "text": value.quote} for key, value in sources.items()],
-            }, ensure_ascii=False)), validate=validate, max_tokens=4500, deadline=deadline,
+            }, ensure_ascii=False)), max_tokens=4500, deadline=deadline,
         )
-        edits = [EditAdvice(
-            priority=advice.priority, target=advice.target, reason=advice.reason, action=advice.action,
-            original_quote="\n".join(sources[key].quote for key in dict.fromkeys(advice.source_ids)) or None,
-            jd_quote=advice.jd_quote,
-        ) for advice in draft.resume_suggestions]
+        edits, learning, rejected = self._check_references(draft, text, sources)
+        overview, warnings = draft.overview, draft.warnings
+        if rejected:
+            overview = "已根据可核实的依据筛选建议。"
+            warnings = ["部分引用未通过核验，已从结果中移除。"]
+            first_code = rejected[0][0]
+            deviation("evidence_validation", first_code)
+            for code, field_path, resolution in rejected:
+                record_error(code, stage="evidence_validation", field_path=field_path, resolution=resolution)
+            state_change("advice_evidence", invalid_reference_count=len(rejected),
+                         kept_resume_suggestions=len(edits), kept_learning_suggestions=len(learning),
+                         skipped_resume_suggestions=len(draft.resume_suggestions) - len(edits),
+                         skipped_learning_suggestions=len(draft.learning_suggestions) - len(learning))
+            corrected(first_code)
         result = MatchResponse(
-            resume_id=resume_id, overview=draft.overview, resume_suggestions=edits,
-            learning_suggestions=draft.learning_suggestions,
-            warnings=list(dict.fromkeys(resume.warnings + draft.warnings)),
+            resume_id=resume_id, overview=overview, resume_suggestions=edits,
+            learning_suggestions=learning,
+            warnings=list(dict.fromkeys(resume.warnings + warnings)),
             resume_revision=resume.revision,
         )
         if self.store.get(resume_id, "resume").response.revision != resume.revision:
@@ -80,3 +82,48 @@ class MatchService:
                 result.model_dump(mode="json"), self.model.settings.llm_model,
                 target_basis or ("role" if general_role else "jd"), target_label or text[:100], source_url)
         return result
+
+    @staticmethod
+    def _check_references(draft: MatchDraft, text: str, sources: dict[str, Evidence]):
+        jd = compact(text)
+        edits, learning, rejected = [], [], []
+
+        def supported(quote: str) -> bool:
+            normalized = compact(quote)
+            return bool(normalized and normalized in jd)
+
+        for index, advice in enumerate(draft.resume_suggestions):
+            jd_quote = advice.jd_quote if supported(advice.jd_quote) else None
+            original_quote = "\n".join(sources[key].quote for key in dict.fromkeys(advice.source_ids)
+                                       if key in sources) or None
+            invalid_source = any(key not in sources for key in advice.source_ids)
+            keep = jd_quote is not None or original_quote is not None
+            resolution = "reference_removed" if keep else "suggestion_skipped"
+            path = f"resume_suggestions[{index}]"
+            if jd_quote is None:
+                rejected.append(("UNSUPPORTED_JD_QUOTE", f"{path}.jd_quote", resolution))
+            if invalid_source:
+                rejected.append(("UNKNOWN_RESUME_SOURCE_ID", f"{path}.source_ids", resolution))
+            if not keep:
+                continue
+
+            target, reason, action = advice.target, advice.reason, advice.action
+            # Free-form advice may repeat claims from a rejected reference.
+            if jd_quote is None:
+                target = "补充简历已有经历"
+                reason = "简历中有可核对的相关片段。"
+                action = "如果片段对应你的实际经历，补充你承担的职责、采用的方法和已核实的结果。"
+            elif invalid_source:
+                target = "核对岗位要求与个人经历"
+                reason = "岗位材料中有可核对的要求。"
+                action = "核对下方岗位依据。如果有对应经历，可补充实际职责和已核实的结果。"
+            edits.append(EditAdvice(priority=advice.priority, target=target, reason=reason, action=action,
+                                    original_quote=original_quote, jd_quote=jd_quote))
+
+        for index, advice in enumerate(draft.learning_suggestions):
+            if supported(advice.jd_quote):
+                learning.append(advice)
+            else:
+                rejected.append(("UNSUPPORTED_JD_QUOTE", f"learning_suggestions[{index}].jd_quote",
+                                 "suggestion_skipped"))
+        return edits, learning, rejected

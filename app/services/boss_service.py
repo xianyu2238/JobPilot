@@ -57,9 +57,9 @@ class BossJobService:
         self._cache = {}
         self._gate = Lock()
 
-    async def search(self, query: BossSearchInput) -> JobSearchResult:
+    async def search(self, query: BossSearchInput, *, browser_settings=None, connection_id=None) -> JobSearchResult:
         search_url(query)  # validate before launching a browser
-        key = (query.keyword.casefold(), query.city.removesuffix("市"), query.job_type)
+        key = (connection_id, query.keyword.casefold(), query.city.removesuffix("市"), query.job_type)
         now = time.monotonic()
         for old_key, (stamp, _) in list(self._cache.items()):
             if now - stamp >= self.settings.boss_cache_seconds:
@@ -74,6 +74,10 @@ class BossJobService:
 
         def collect():
             try:
+                if browser_settings is not None:
+                    from app.services.boss_drission import collect_jobs
+
+                    return collect_jobs(browser_settings, query, deadline, connection_id)
                 return self.collector(query, deadline)
             finally:
                 self._gate.release()
@@ -83,15 +87,19 @@ class BossJobService:
                 jobs, warnings = await asyncio.to_thread(collect)
         except TimeoutError:
             raise AppError(504, "BOSS_TIMEOUT", "招聘查询超时，请稍后重试。") from None
-        result = JobSearchResult(keyword=query.keyword, city=query.city.removesuffix("市"), job_type=query.job_type,
-                                 jobs=self._filter(jobs, query), warnings=warnings)
-        if len(result.jobs) < 3:
-            result.warnings.append(f"本次仅取得 {len(result.jobs)} 条符合条件的岗位，未补造数据。")
+        result = self.result(query, jobs, warnings)
         if result.jobs and self.settings.boss_cache_seconds:
             if len(self._cache) >= 20:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[key] = (time.monotonic(), deepcopy(result))
         return result
+
+    def result(self, query, jobs, warnings):
+        cards = self._filter(jobs, query)
+        if len(cards) < 3:
+            warnings = [*warnings, f"本次取得 {len(cards)} 条符合条件的岗位。"]
+        return JobSearchResult(keyword=query.keyword, city=query.city.removesuffix("市"),
+                               job_type=query.job_type, jobs=cards, warnings=warnings)
 
     @staticmethod
     def _filter(jobs, query):

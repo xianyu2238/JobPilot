@@ -6,6 +6,7 @@ from typing import Literal
 from fastapi import APIRouter, File, Request, UploadFile
 from fastapi.responses import Response
 
+from app.agents.career_agent import CareerAgent
 from app.core.errors import AppError
 from app.schemas.business import ConfirmInput, ResumeResponse, ResumeUpdateInput, StructureInput
 from app.services.resume_service import ResumeService
@@ -32,18 +33,11 @@ def upload_resume(request: Request, file: UploadFile = File(...), recognition_mo
     finally:
         file.file.close()
     filename = Path((file.filename or "resume").replace("\\", "/")).name[:200]
-    repository = store(request)
-    if hasattr(repository, "save_upload"):
-        temporary = MemoryRepository()
-        service = ResumeService(settings, request.app.state.model, temporary, request.app.state.ocr)
-        parsed = service.upload(b"".join(chunks), filename, recognition_mode)
-        if not save_text_only:
-            try:
-                parsed = service.structure(parsed.resume_id, parsed.revision)
-            except AppError as exc:
-                raise AppError(exc.status, "RESUME_STRUCTURE_FAILED", exc.message + " 原有资料已保留；也可选择仅保存识别原文后手动填写。") from None
-        return repository.save_upload(temporary.get(parsed.resume_id, "resume"), expected_revision)
-    return ResumeService(settings, request.app.state.model, repository, request.app.state.ocr).upload(b"".join(chunks), filename, recognition_mode)
+    return CareerAgent.prepare_resume(
+        settings, request.app.state.model, store(request), request.app.state.ocr,
+        b"".join(chunks), filename, recognition_mode,
+        expected_revision=expected_revision, save_text_only=save_text_only,
+    )
 
 
 @router.get("/current")

@@ -1,0 +1,329 @@
+"""Interview workflows through the API and durable LangGraph checkpoints."""
+
+import json
+from uuid import uuid4
+
+from fastapi.testclient import TestClient
+import pymupdf
+import pytest
+from sqlalchemy import func, select
+
+from app.core.errors import AppError
+from app.main import create_app
+from app.models.interview import InterviewAnswer, InterviewEvaluation, InterviewQuestion, InterviewSession
+from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
+from app.models.persistence import User
+from app.services.interview.retrieval import bm25, reciprocal_rank_fusion, retrieve_questions
+from test_persistence import account, persistent_app  # noqa: F401
+
+
+class InterviewModel:
+    def __init__(self, fail_evaluation=False):
+        self.fail_evaluation = fail_evaluation
+        self.evaluated = []
+        self.followups = 0
+
+    def extract(self, schema, instructions, payload, *, validate=None, **kwargs):
+        data = json.loads(payload)
+        if schema.__name__ == "InterviewProfile":
+            assert "personal_info" not in data["resume"]
+            body = {"technical_focus": ["RAG", "Python"], "role_requirements": ["向量检索"],
+                    "projects": [{"title": "题库助手", "technologies": ["Python"], "contribution": "实现检索", "challenge": "去重"}]}
+        elif schema.__name__ == "QuestionDraft":
+            body = {"questions": [
+                {"prompt": "请说明你的题库助手如何实现向量检索和去重。", "kind": "project", "difficulty": "basic",
+                 "reference_answer": "说明索引结构、个人实现和去重规则。", "key_points": ["向量索引"], "rubric": ["说明本人贡献"]},
+                {"prompt": "为什么需要对混合检索结果按相关性重新排序？", "kind": "technical", "difficulty": "medium",
+                 "reference_answer": "融合改善召回，精排更细致地比较问题与候选段落。", "key_points": ["相关度"], "rubric": ["阐明精排目标"]},
+            ]}
+            if data["sources"]:
+                body["questions"][1]["source_id"] = data["sources"][0]["id"]
+        elif schema.__name__ == "Evaluation":
+            self.evaluated.append(data["original_answer"])
+            if self.fail_evaluation:
+                self.fail_evaluation = False
+                raise AppError(502, "LLM_UPSTREAM_ERROR", "synthetic")
+            project = data["kind"] == "project"
+            body = {"dimensions": {"correctness": 80, "completeness": 60, "logic": 70, "clarity": 90,
+                                   "technical_depth": 60 if project else None, "personal_contribution": 60 if project else None},
+                    "covered": ["索引"], "missing": ["去重边界"], "errors": [], "improvements": ["提供测试案例"],
+                    "summary": "描述清楚，建议补充去重边界。", "followup_kind": "technical_depth" if project else None}
+        elif schema.__name__ == "Followup":
+            self.followups += 1
+            prompt = ["你会如何处理同一章节的多个命中片段？", "如何设计数据验证去重规则的影响？"][len(data["turns"]) - 1]
+            body = {"prompt": prompt, "reference_answer": "说明按父块聚合，设计边界样例。", "key_points": ["父块"]}
+        elif schema.__name__ == "ReportNarrative":
+            body = {"overview": "能描述索引结构和基本流程。", "strengths": ["表达清晰"], "weak_points": ["去重边界"],
+                    "next_steps": ["用真实样例验证召回"], "review_questions": ["如何在长文档中做父子块去重？"]}
+        elif schema.__name__ == "InterviewLearningPlan":
+            assert data["weak_points"] == ["去重边界"]
+            body = {"overview": "补充检索测试", "tasks": [{"topic": "父子块去重", "exercise": "构造重复命中",
+                                                       "deliverable": "提交回归用例"}]}
+        else:
+            raise AssertionError(schema.__name__)
+        result = schema.model_validate(body)
+        if validate:
+            validate(result)
+        return result
+
+
+def save_resume(client):
+    result = client.post("/api/resumes/manual", json={"projects": [
+        {"title": "题库助手", "description": "我实现 Python 检索流程并处理同一小节重复命中。"},
+    ]})
+    assert result.status_code == 201, result.text
+    return result.json()["resume_id"], result.json()["revision"]
+
+
+def action(client, view, kind, answer=None, status=200):
+    payload = {"kind": kind, "token": view["token"]}
+    if answer is not None:
+        payload["answer"] = answer
+    response = client.post(f'/api/interviews/{view["id"]}/actions', json=payload)
+    assert response.status_code == status, response.text
+    return response.json()
+
+
+@pytest.mark.parametrize("mode", ["simulation", "practice"])
+def test_interview_resume_scoring_report_isolation_and_chat(persistent_app, mode):
+    model = InterviewModel(fail_evaluation=True)
+    persistent_app.state.model = model
+    with TestClient(persistent_app) as client:
+        account(client)
+        resume_id, revision = save_resume(client)
+        offer = client.post("/api/agent/chat", json={
+            "message": "根据我的简历，模拟一场 AI Agent 开发工程师面试。",
+            "resume_id": resume_id, "resume_revision": revision, "jd_text": "熟悉 RAG 检索",
+        })
+        assert offer.status_code == 200, offer.text
+        chat = offer.json()
+        assert chat["interview_offer"]["role"] == "AI Agent 开发工程师"
+        assert chat["interview_offer"]["jd_text"] == "熟悉 RAG 检索"
+        request = {**chat["interview_offer"], "mode": mode, "question_count": 2, "request_id": uuid4().hex,
+                   "resume_id": resume_id, "resume_revision": revision, "chat_session_id": chat["session_id"]}
+        created = client.post("/api/interviews", json=request)
+        assert created.status_code == 201, created.text
+        draft = created.json()
+        assert draft["status"] == "paused"
+        assert draft["prepared"] and draft["prompt"] is None
+        assert client.post("/api/interviews", json=request).json()["id"] == draft["id"]
+        started = action(client, draft, "start")
+        assert started["status"] == "in_progress"
+        assert started["current_number"] == 1
+        assert "reference_answer" not in json.dumps(started, ensure_ascii=False)
+        action(client, draft, "start", status=409)
+
+        original = "  我亲自实现向量索引。\n请保留原始文本 <tag> & 两个空格  "
+        failed = action(client, started, "answer", original)
+        assert failed["needs_retry"]
+        with persistent_app.state.database.transaction() as session:
+            assert session.scalar(select(InterviewAnswer.original_answer)) == original
+            assert session.scalar(select(func.count()).select_from(InterviewEvaluation)) == 0
+
+        followup = action(client, failed, "retry")
+        assert followup["followup_index"] == 1
+        assert (followup["feedback"] is not None) == (mode == "practice")
+        if mode == "practice":
+            assert followup["feedback"]["dimensions"]["personal_contribution"] == 60
+        paused = action(client, followup, "pause")
+        assert paused["status"] == "paused"
+        action(client, paused, "answer", "不能跳过恢复步骤", status=409)
+
+        saved_id = paused["id"]
+        authorization = client.headers["Authorization"]
+        settings = persistent_app.state.settings
+
+    restarted_app = create_app(settings)
+    restarted_app.state.model = model
+    with TestClient(restarted_app, headers={"Authorization": authorization}) as restarted:
+        fetched = restarted.get(f"/api/interviews/{saved_id}").json()
+        assert fetched["status"] == "paused"
+        assert fetched["token"] == paused["token"]
+        again = action(restarted, fetched, "resume")
+        assert again["followup_index"] == 1 and again["prompt"] == followup["prompt"]
+        next_followup = action(restarted, again, "answer", "按父块 ID 合并同一小节。")
+        assert next_followup["followup_index"] == 2
+        review = action(restarted, next_followup, "answer", "构造三个子块命中同一个父块。")
+        assert review["prompt"] is None and review["question_review"] == {
+            "question_number": 1, "summary": "你讲到了索引。", "improvement": "提供测试案例",
+        }
+        assert (review["feedback"] is not None) == (mode == "practice")
+        action(restarted, review, "answer", "不能跳过本题简评", status=409)
+        paused_review = action(restarted, review, "pause")
+        restored_review = action(restarted, paused_review, "resume")
+        assert restored_review["question_review"] == review["question_review"]
+        second = action(restarted, restored_review, "next")
+        assert second["current_number"] == 2
+        assert second["question_review"] is None
+        assert model.followups == 2
+        skipped = action(restarted, second, "skip")
+        assert skipped["status"] == "in_progress" and skipped["prompt"] is None
+        completed = action(restarted, skipped, "end")
+        assert completed["status"] == "completed" and completed["report"]["score"] == 70
+        pdf = restarted.get(completed["report"]["pdf_url"])
+        assert pdf.status_code == 200
+        with pymupdf.open(stream=pdf.content, filetype="pdf") as document:
+            text = "".join(page.get_text() for page in document)
+            assert "我亲自实现向量索引" in text
+            assert "<tag>" in text and "父块 ID" in text and "未评分" not in text.split("逐题评价")[0]
+            assert "已跳过" in text and "第 1 页" in text
+        learning = restarted.post(f"/api/interviews/{saved_id}/learning-plan")
+        assert learning.status_code == 200, learning.text
+        assert learning.json()["tasks"][0]["topic"] == "父子块去重"
+        history = restarted.get(f'/api/history/sessions/{chat["session_id"]}').json()
+        assert [item["interview_result"] for item in history["messages"] if item.get("interview_result")] == [saved_id]
+
+        with restarted_app.state.database.transaction() as session:
+            row = session.get(InterviewSession, saved_id)
+            assert row.thread_id != row.id and row.resume_revision == revision
+            assert session.scalar(select(func.count()).select_from(InterviewQuestion)) == 2
+            answers = list(session.scalars(select(InterviewAnswer).order_by(InterviewAnswer.created_at)))
+            assert [item.original_answer for item in answers] == [
+                original, "按父块 ID 合并同一小节。", "构造三个子块命中同一个父块。", None,
+            ]
+
+        account(restarted, 2)
+        assert restarted.get("/api/interviews").json() == []
+        assert restarted.get(f"/api/interviews/{saved_id}").status_code == 404
+        assert restarted.get(completed["report"]["pdf_url"]).status_code == 404
+        assert restarted.post(f"/api/interviews/{saved_id}/learning-plan").status_code == 404
+        action(restarted, completed, "retry", status=404)
+        denied = restarted.post("/api/interviews", json={**request, "request_id": uuid4().hex})
+        assert denied.status_code == 404
+
+
+def test_hybrid_ranking_uses_lexical_and_vector_signals():
+    rows = [
+        ("k1", ["检索"], "向量召回和文档重排序"),
+        ("k2", ["工具"], "Python FastAPI LangGraph"),
+        ("k3", ["搜索"], "向量召回和混合检索"),
+    ]
+    assert bm25(rows, "混合检索 LangGraph") == ["k3", "k2", "k1"]
+    assert reciprocal_rank_fusion(["k1", "k3"], ["k3", "k2", "k1"])[0] == "k3"
+
+
+def test_interview_keeps_rag_citation_and_unanswered_followup_on_early_finish(persistent_app, monkeypatch):
+    citation = {"id": "source_1", "section_id": "source_1", "filename": "混合检索题库.md",
+                "section_path": ["混合检索"], "excerpt": "为什么需要重排序？精排计算匹配度。",
+                "page_start": None, "line_start": 6}
+    monkeypatch.setattr("app.agents.interview_graph.retrieve_questions", lambda *_: [citation])
+    persistent_app.state.model = InterviewModel()
+    with TestClient(persistent_app) as client:
+        account(client)
+        save_resume(client)
+        created = client.post("/api/interviews", json={"role": "AI Agent 开发", "question_count": 2,
+                                                       "request_id": uuid4().hex})
+        assert created.status_code == 201, created.text
+        started = action(client, created.json(), "start")
+        followup = action(client, started, "answer", "我实现了题库检索。")
+        completed = action(client, followup, "end")
+        assert completed["report"]
+        with persistent_app.state.database.transaction() as sql:
+            questions = list(sql.scalars(select(InterviewQuestion).order_by(InterviewQuestion.position)))
+            assert [item.source for item in questions] == ["LLM", "RAG"]
+            assert questions[1].details["citation"] == citation
+            unanswered = sql.scalar(select(InterviewAnswer).where(InterviewAnswer.outcome == "unanswered"))
+            assert unanswered.prompt == followup["prompt"] and unanswered.original_answer is None
+        with pymupdf.open(stream=client.get(completed["report"]["pdf_url"]).content, filetype="pdf") as document:
+            text = "".join(page.get_text() for page in document)
+            assert "混合检索题库.md" in text and followup["prompt"] in text
+
+
+def test_postgres_hybrid_retrieval_respects_owner_topic_and_rerank(persistent_app, monkeypatch):
+    database, settings = persistent_app.state.database, persistent_app.state.settings
+    if database.engine.dialect.name != "postgresql":
+        pytest.skip("pgvector is exercised using the isolated PostgreSQL fixture")
+    settings.embedding_dimensions = 1024
+    settings.embedding_model = "synthetic"
+
+    def vec(x, y):
+        return [x, y] + [0.0] * 1022
+
+    with database.transaction() as sql:
+        for user in ("alice", "bob"):
+            sql.add(User(id=user, email=f"{user}@example.com", display_name=user, password_hash="synthetic"))
+        sql.flush()
+        for user in ("alice", "bob"):
+            sql.add(KnowledgeBase(id=f"kb_{user}", user_id=user, name="synthetic"))
+        sql.flush()
+        for index, (user, topic) in enumerate((("alice", "后端"), ("alice", "前端"), ("bob", "后端"))):
+            sql.add(KnowledgeDocument(id=f"doc_{index}", knowledge_base_id=f"kb_{user}", user_id=user,
+                                      filename=f"{user}-{topic}.md", topic=topic, media_type="text/markdown",
+                                      storage_key=f"{user}/{index}", sha256=str(index) * 64, status="ready",
+                                      embedding_model="synthetic", embedding_dimensions=1024))
+        sql.flush()
+        for name, document, body, embedding in (
+            ("semantic_only", "doc_0", "异步任务队列", vec(1, 0)),
+            ("keyword_only", "doc_0", "RAG 向量检索的关键词匹配", vec(0, 1)),
+            ("wrong_topic", "doc_1", "RAG 向量检索", vec(1, 0)),
+            ("wrong_owner", "doc_2", "RAG 向量检索", vec(1, 0)),
+        ):
+            sql.add(KnowledgeChunk(id=name, document_id=document, chunk_index=1 if name == "keyword_only" else 0,
+                                   chunk_type="section", content=body, section_path=["面试题"],
+                                   source_regions=[], chunking_version="synthetic", embedding=embedding))
+
+    class Embedding:
+        def embed_query(self, query, *, deadline):
+            return vec(1, 0)
+
+    class Reranker:
+        def extract(self, schema, instructions, payload, *, validate, **kwargs):
+            candidates = json.loads(payload)["candidates"]
+            assert {item["id"] for item in candidates} == {"semantic_only", "keyword_only"}
+            result = schema(ids=["keyword_only", "semantic_only"])
+            validate(result)
+            return result
+
+    monkeypatch.setattr("app.services.interview.retrieval.local_embedding_client", lambda _: Embedding())
+    selected = retrieve_questions(database, settings, Reranker(), "alice", "后端", "RAG 向量检索", deadline=None)
+    assert [item["id"] for item in selected] == ["keyword_only", "semantic_only"]
+
+
+def test_chat_launches_interview_window_and_labels_followups(persistent_app, monkeypatch):
+    import frontend.agent_chat as chat
+    import frontend.interview as interview
+    from test_frontend import authenticated_page
+
+    persistent_app.state.model = InterviewModel()
+    with TestClient(persistent_app) as client:
+        account(client)
+        resume_id, _ = save_resume(client)
+
+        def backend(base, method, path, **kwargs):
+            response = client.request(method, path, **kwargs)
+            assert response.is_success, response.text
+            return response.json()
+
+        monkeypatch.setattr(chat, "request", backend)
+        monkeypatch.setattr(interview, "request", backend)
+        page = authenticated_page()
+        page.session_state["resume"] = {"resume_id": resume_id, "revision": 1, "parse_status": "structured"}
+        page.button(key="nav_agent").click().run()
+        page.chat_input[0].set_value("根据我的简历，模拟一场 AI Agent 开发工程师面试。").run()
+        assert any(item.label == "面试记录" for item in page.sidebar.button)
+        assert all(item.label != "模拟面试" for item in page.sidebar.button)
+        next(item for item in page.button if item.label == "准备模拟面试").click().run()
+        assert not page.exception and page.chat_input
+        assert next(item for item in page.text_input if item.label == "目标岗位").value == "AI Agent 开发工程师"
+        next(item for item in page.number_input if item.label == "主问题数量").set_value(2)
+        opened = []
+        monkeypatch.setattr(interview, "open_window", lambda interview_id, **__: opened.append(interview_id))
+        next(item for item in page.button if item.label == "准备题目").click().run()
+        assert not page.exception and page.chat_input and len(set(opened)) == 1
+
+        popup = authenticated_page()
+        popup.query_params["interview_window"] = opened[-1]
+        popup.run()
+        assert not popup.exception and not popup.chat_input and not popup.sidebar.button
+        next(item for item in popup.button if item.label == "开始面试").click().run()
+        assert not popup.exception
+        for text in ("我实现向量索引。", "使用父块 ID 去重。", "用多片段命中做测试。"):
+            next(item for item in popup.text_area if item.label == "你的回答").set_value(text)
+            next(item for item in popup.button if item.label == "提交回答").click().run()
+            assert not popup.exception
+            if text.startswith("我实现"):
+                assert any("【追问】" in item.value for item in popup.markdown)
+        assert any("第 1 题简评" in item.value for item in popup.subheader)
+        assert not any(item.label == "你的回答" for item in popup.text_area)
+        next(item for item in popup.button if item.label == "下一题").click().run()
+        assert any("第 2 / 2 题" in item.value for item in popup.markdown)

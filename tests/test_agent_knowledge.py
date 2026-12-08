@@ -36,7 +36,7 @@ def test_knowledge_turns_keep_citations_and_stay_out_of_online_context(page_back
         online_requests.append(body)
         return {"content": "普通求职回复"}
 
-    monkeypatch.setattr("app.agents.knowledge.search_knowledge", local_search)
+    monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", local_search)
     provider(persistent_app, online)
     endpoint = "/api/agent/chat"
     question = "根据我的题库，解释滑动窗口记忆"
@@ -83,7 +83,7 @@ def test_agent_ui_selects_scope_and_opens_original_page(page_backend, persistent
         assert scope.topic == "RAG"
         return "matched", [sample_source(document_id)]
 
-    monkeypatch.setattr("app.agents.knowledge.search_knowledge", local_search)
+    monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", local_search)
     page = new_page()
     login(page)
     page.button(key="nav_agent").click().run()
@@ -175,7 +175,7 @@ def test_auto_route_uses_local_evidence_and_keeps_career_tools_separate(page_bac
         online.append(body)
         return {"content": "普通求职回复"}
 
-    monkeypatch.setattr("app.agents.knowledge.search_knowledge", local)
+    monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", local)
     provider(persistent_app, ordinary)
     endpoint = "/api/agent/chat"
 

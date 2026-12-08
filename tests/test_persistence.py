@@ -77,6 +77,91 @@ def upload(client, revision=None):
     return response.json()
 
 
+def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persistent_app, monkeypatch):
+    from contextlib import contextmanager
+    import time
+    from types import SimpleNamespace
+
+    from app.services import boss_connection, boss_drission
+    from app.services.boss_drission import parse_job_response, profile_path, read_connection
+    from test_boss_drission import response_body
+    from test_agent import provider, tool_call
+
+    query = {"keyword": "Python 后端", "city": "上海", "job_type": "fulltime"}
+    targets = []
+    packet = SimpleNamespace(url="https://www.zhipin.com/wapi/zpgeek/search/joblist.json",
+                             response=SimpleNamespace(body=response_body()))
+    listen = SimpleNamespace(start=lambda _: None, wait=lambda **_: packet, stop=lambda: None)
+    page = SimpleNamespace(listen=listen, get=lambda target, **_: targets.append(target),
+                           url="https://www.zhipin.com/web/geek/jobs",
+                           html="<header><button>退出登录</button></header>")
+
+    @contextmanager
+    def open_browser(settings):
+        profile_path(settings).mkdir(parents=True)
+        yield page
+
+    monkeypatch.setattr(boss_connection, "open_page", open_browser)
+    provider(persistent_app, lambda _: tool_call("search_boss_jobs", query))
+    connection = "/api/jobs/boss/connection"
+    with TestClient(persistent_app) as first, TestClient(persistent_app) as second:
+        assert first.get(connection).status_code == 401
+        account(first)
+        account(second, 2)
+        chat = first.post("/api/agent/chat", json={"message": "查上海 Python 后端全职岗位"}).json()
+        assert chat["tool_steps"][0]["code"] == "BOSS_CONNECT_REQUIRED"
+        assert chat["tool_steps"][0]["boss_query"] == query
+        assert not targets
+
+        started = first.post(connection, json=query).json()
+        assert second.post(f"{connection}/{started['operation_id']}/cancel").status_code == 404
+        for _ in range(100):
+            if first.get(connection).json()["connected"]:
+                break
+            time.sleep(0.02)
+        assert first.get(connection).json()["state"] == "connected"
+        assert not second.get(connection).json()["connected"]
+        assert second.post("/api/jobs/boss/search", json=query).json()["code"] == "BOSS_CONNECT_REQUIRED"
+
+        session_id = chat["session_id"]
+        resume = f"/api/agent/sessions/{session_id}/boss/resume"
+        assert second.post(resume, json=query).status_code == 404
+        assert first.post(resume, json={**query, "city": "杭州"}).status_code == 409
+        result = first.post(resume, json=query)
+        assert result.status_code == 200, result.text
+        assert len(result.json()["job_cards"]) == 3
+        assert first.post(resume, json=query).json() == result.json()
+        detail = first.get(f"/api/history/sessions/{session_id}").json()
+        assert [message["role"] for message in detail["messages"]] == ["user", "assistant", "assistant"]
+        assert len(targets) == 2
+
+        def repeat_old_prompt(body):
+            assert "后端确认当前账号已连接" in body["messages"][0]["content"]
+            assert all("请先连接 BOSS" not in (message.get("content") or "") for message in body["messages"][1:])
+            if body["messages"][-1]["role"] == "tool":
+                return {"content": "已搜索新的岗位。"}
+            return {"content": "请先连接 BOSS 直聘，再查询岗位。"}
+
+        def collect_again(settings, search, _deadline, connection_id):
+            assert connection_id == read_connection(profile_path(settings))
+            assert search.keyword == "Java 后端"
+            return parse_job_response(response_body()), []
+
+        provider(persistent_app, repeat_old_prompt)
+        monkeypatch.setattr(boss_drission, "collect_jobs", collect_again)
+        repeated = first.post("/api/agent/chat", json={
+            "message": "查上海 Java 后端全职岗位", "session_id": session_id,
+        })
+        assert repeated.status_code == 200, repeated.text
+        assert repeated.json()["tool_steps"][0]["status"] == "success"
+        assert "请先连接" not in repeated.json()["answer"]
+
+        assert second.delete(connection).status_code == 200
+        assert first.get(connection).json()["connected"]
+        assert first.delete(connection).json()["state"] == "disconnected"
+        assert first.post("/api/jobs/boss/search", json=query).json()["code"] == "BOSS_CONNECT_REQUIRED"
+
+
 def test_accounts_revocation_and_password_hash(persistent_app):
     with TestClient(persistent_app) as client:
         assert client.get("/api/resumes/current").status_code == 401

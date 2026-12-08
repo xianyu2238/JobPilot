@@ -115,20 +115,25 @@ def test_advice_uses_server_side_job_card_and_survives_followup(client, applicat
 
 def test_search_then_advice_in_same_graph_uses_new_card(client, application):
     context = add_resume(application, confirmed=False)
-    advice_model(application)
+    calls = advice_model(application, mutate=lambda draft: draft["learning_suggestions"][0].update(jd_quote="编造的岗位要求"))
     application.state.boss_jobs = BossJobService(application.state.settings, collector=lambda *_: (sample_jobs(3), []))
     def complete(body):
         last = body["messages"][-1]
         if last["role"] != "tool":
             return tool_call("search_boss_jobs", {"keyword": "Python", "city": "上海", "job_type": "fulltime"})
         if last.get("name") == "search_boss_jobs":
-            return tool_call("suggest_resume_changes", {"job_index": 1})
+            return tool_call("suggest_resume_changes", {"job_index": 2})
         return {"content": "建议已生成。"}
     provider(application, complete)
-    response = client.post("/api/agent/chat", json={"message": "查上海Python后端全职岗位，并按第一个给简历建议", **context})
+    response = client.post("/api/agent/chat", json={"message": "查上海Python后端全职岗位，并按第二个给简历建议", **context})
     assert response.status_code == 200, response.text
     assert len(response.json()["job_cards"]) == 3
-    assert response.json()["advice_results"][0]["basis"] == "job_card"
+    result = response.json()["advice_results"][0]
+    assert result["basis"] == "job_card"
+    assert result["source_url"] == response.json()["job_cards"][1]["source_url"]
+    assert result["resume_suggestions"][0]["target"] == "项目经历"
+    assert result["resume_suggestions"][0]["jd_quote"] == "Python"
+    assert len(calls) == 1
 
 
 @pytest.mark.parametrize("args,code", [
@@ -149,12 +154,15 @@ def test_invalid_advice_target_is_not_sent_to_analysis(client, application, args
 
 def test_advice_cannot_invent_jd_citations(client, application):
     context = add_resume(application, confirmed=False)
-    advice_model(application, mutate=lambda draft: draft["resume_suggestions"][0].update(jd_quote="编造的岗位要求"))
+    calls = advice_model(application, mutate=lambda draft: draft["resume_suggestions"][0].update(jd_quote="编造的岗位要求"))
     advice_agent(application, ["suggest_resume_changes"], {"jd_text": JD})
     response = client.post("/api/agent/chat", json={"message": JD, **context})
     assert response.status_code == 200
-    assert response.json()["tool_steps"][0]["code"] == "LLM_OUTPUT_INVALID"
-    assert not response.json()["advice_results"]
+    assert response.json()["tool_steps"][0]["status"] == "success"
+    suggestion = response.json()["advice_results"][0]["resume_suggestions"][0]
+    assert suggestion["jd_quote"] is None
+    assert suggestion["original_quote"]
+    assert len(calls) == 1
 
 
 def test_advice_rejects_version_changed_during_analysis(client, application):

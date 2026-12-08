@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     data_directory: str = "data/documents"
     auth_session_hours: int = Field(default=24, ge=1, le=720)
     browser_origins: str = "http://127.0.0.1:8501,http://localhost:8501"
+    langfuse_base_url: str = ""
+    langfuse_project_id: str = ""
+    langfuse_public_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    langfuse_secret_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    langfuse_capture_failed_output: bool = False
 
     embedding_base_url: str = ""
     embedding_proxy: str = ""
@@ -79,7 +84,8 @@ class Settings(BaseSettings):
     def empty_embedding_dimensions(cls, value):
         return None if isinstance(value, str) and not value.strip() else value
 
-    @field_validator("llm_base_url", "llm_proxy", "api_base_url", "resume_generation_base_url", "embedding_base_url", "embedding_proxy")
+    @field_validator("llm_base_url", "llm_proxy", "api_base_url", "resume_generation_base_url", "embedding_base_url",
+                     "embedding_proxy", "langfuse_base_url")
     @classmethod
     def validate_url(cls, value: str) -> str:
         from urllib.parse import urlsplit

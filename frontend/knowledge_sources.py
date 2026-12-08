@@ -1,4 +1,4 @@
-"""Render verified knowledge excerpts and owner-checked source pages."""
+"""Render verified knowledge excerpts and owner-checked original text."""
 
 import streamlit as st
 
@@ -13,19 +13,38 @@ def page_label(start, end):
     return f"第 {start}–{end} 页"
 
 
+def line_label(start, end):
+    return f"第 {start} 行" if end is None or start == end else f"第 {start}–{end} 行"
+
+
 def render_knowledge_sources(base, sources, key_prefix):
     for index, source in enumerate(sources, 1):
         start, end = source["page_start"], source["page_end"]
+        line_start, line_end = source.get("line_start"), source.get("line_end")
+        location = line_label(line_start, line_end) if line_start is not None else page_label(start, end)
         key = f"{key_prefix}_{index}_{source['chunk_id']}"
-        with st.expander(f"{index}. {source['filename']} · {page_label(start, end)}", expanded=index == 1):
+        with st.expander(f"{index}. {source['filename']} · {location}", expanded=index == 1):
             if source["section_path"]:
                 st.text(" / ".join(source["section_path"]))
             st.text(source["excerpt"])
             if source.get("parent_excerpt") and st.checkbox("查看小节上下文", key=f"{key}_context"):
-                st.caption(page_label(source.get("parent_page_start"), source.get("parent_page_end")))
+                parent_line = source.get("parent_line_start")
+                st.caption(line_label(parent_line, source.get("parent_line_end")) if parent_line is not None
+                           else page_label(source.get("parent_page_start"), source.get("parent_page_end")))
                 st.text(source["parent_excerpt"])
             if not source.get("available", True):
                 st.caption("原始资料已不可用，以上为当时引用的摘录。")
+                continue
+            if line_start is not None:
+                if st.button("查看 Markdown 原文", key=f"{key}_open"):
+                    try:
+                        limit = min(200, (line_end or line_start) - line_start + 1)
+                        original = api.request(base, "GET", f"/api/knowledge/documents/{source['document_id']}/text",
+                                               params={"start": line_start, "limit": limit})
+                        st.caption(line_label(original["line_start"], original["line_end"]))
+                        st.text(original["text"])
+                    except api.APIError as exc:
+                        st.warning(str(exc))
                 continue
             if start is None:
                 continue

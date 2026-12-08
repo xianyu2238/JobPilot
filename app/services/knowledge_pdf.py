@@ -1,7 +1,7 @@
-"""Structure-aware PDF parsing for the local knowledge import."""
+"""Structure-aware PDF parsing and shared knowledge chunk helpers."""
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import pymupdf
 
@@ -18,12 +18,13 @@ UNNUMBERED = {
 
 @dataclass(frozen=True)
 class Line:
-    page: int
-    rect: tuple[float, float, float, float]
+    page: int | None
+    rect: tuple[float, float, float, float] | None
     text: str
     bold: bool
     code: bool
     block: int
+    number: int | None = None
 
 
 @dataclass
@@ -37,8 +38,8 @@ class Section:
 @dataclass(frozen=True)
 class Fragment:
     content: str
-    page_start: int
-    page_end: int
+    page_start: int | None
+    page_end: int | None
     regions: list[dict]
 
 
@@ -131,6 +132,13 @@ def parse_knowledge_pdf(payload: bytes, *, max_pages: int | None = None):
 
 
 def fragment(lines):
+    if not lines:
+        return Fragment("", None, None, [])
+    if lines[0].page is None:
+        return Fragment(
+            "\n".join(line.text for line in lines), None, None,
+            [{"line_start": lines[0].number, "line_end": lines[-1].number}],
+        )
     bounds = {}
     content = []
     previous = None
@@ -154,6 +162,12 @@ def fragment(lines):
 def split_for_embedding(section, max_chars):
     """Pack whole lines and favor paragraph boundaries when a section is long."""
     body = section.lines
+    if body and body[0].page is None:
+        width = max_chars - 2
+        body = [
+            replace(line, text=line.text[offset:offset + width])
+            for line in body for offset in range(0, max(1, len(line.text)), width)
+        ]
     start = 0
     while start < len(body):
         end = start

@@ -1,0 +1,253 @@
+import json
+
+from fastapi.testclient import TestClient
+import httpx
+from langchain_core.messages import AIMessage, ToolMessage
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import StatusCode
+from pydantic import SecretStr
+import pytest
+
+from app.core.llm import ModelClient
+from app.core.telemetry import BOSS_SEARCH_SKIPPED
+from app.main import create_app
+from app.schemas.agent import KnowledgeSource
+from app.schemas.jobs import JobSearchResult
+from app.services.boss_drission import parse_job_response
+from app.services.boss_service import BossJobService
+from test_agent import add_resume
+from test_boss_jobs import sample_jobs
+from test_persistence import account, persistent_app
+
+
+PREFIX = "langfuse.observation.metadata."
+
+
+@pytest.mark.parametrize("body,reason,details", [
+    ("Private upstream body", "invalid_json", {}),
+    ({"code": 0, "zpData": {}}, "invalid_job_list", {"field_path": "zpData.jobList"}),
+    ({"code": 0, "zpData": {"jobList": [{"encryptJobId": "../invalid"}]}}, "no_valid_job_cards",
+     {"field_path": "zpData.jobList", "job_items_checked": 1, "invalid_ids": 1, "missing_titles": 1}),
+])
+def test_boss_parse_failure_has_private_diagnostics(settings, monkeypatch, caplog, body, reason, details):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    application = create_app(settings)
+    application.state.boss_jobs = BossJobService(settings, collector=lambda *_: (parse_job_response(body), []))
+
+    with TestClient(application) as client:
+        response = client.post("/api/agent/chat", json={
+            "message": "先查上海 Python 后端实习，再按第二个岗位给我简历修改建议",
+        })
+
+    assert response.status_code == 200, response.text
+    step = response.json()["tool_steps"][0]
+    assert step["code"] == "BOSS_RESPONSE_INVALID"
+    assert step["summary"] == "暂时无法获取 BOSS 直聘的岗位结果，请稍后重试。"
+    assert reason not in response.text
+    assert "Private upstream body" not in response.text + caplog.text
+    assert f"reason={reason}" in caplog.text
+    assert f"trace_id={response.headers['X-Trace-ID']}" in caplog.text
+    spans = exporter.get_finished_spans()
+    event = next(span for span in spans if span.name == "error_trace"
+                 and span.attributes.get(PREFIX + "stage") == "boss_response_parse")
+    assert event.attributes[PREFIX + "error_code"] == "BOSS_RESPONSE_INVALID"
+    assert event.attributes[PREFIX + "reason"] == reason
+    for name, value in details.items():
+        assert event.attributes[PREFIX + name] == value
+    specialist = next(span for span in spans if span.context.span_id == event.parent.span_id)
+    assert specialist.name == "agent.job_search_agent"
+    assert any(span.name == "agent.plan.step" and span.context.span_id == specialist.parent.span_id for span in spans)
+    assert all("Private upstream body" not in span.to_json() for span in spans)
+
+
+def test_main_agent_routes_an_explicit_question_bank_request_to_interview_coach(settings, monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", lambda *_, **__: (
+        "matched", [KnowledgeSource(document_id="doc1", chunk_id="chunk1", filename="题库.pdf",
+                                    section_path=["RAG"], page_start=1, page_end=1, excerpt="题库摘录")],
+    ))
+    application = create_app(settings)
+
+    with TestClient(application) as client:
+        response = client.post("/api/agent/chat", json={"message": "从我的题库查一下 RAG"})
+
+    assert response.status_code == 200, response.text
+    assert response.json()["knowledge_sources"][0]["excerpt"] == "题库摘录"
+    spans = exporter.get_finished_spans()
+    coach = next(span for span in spans if span.name == "agent.interview_coach_agent")
+    retrieval = next(span for span in spans if span.name == "agent.knowledge")
+    assert retrieval.parent.span_id == coach.context.span_id
+    assert not any(span.name == "agent.model" for span in spans)
+
+
+def test_trace_records_boss_recovery_and_http_failure_without_payloads(settings, monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    settings.langfuse_base_url = "http://localhost:3000"
+    settings.langfuse_project_id = "agent-test"
+    application = create_app(settings)
+
+    class Boss:
+        def is_connected(self):
+            return True
+
+        async def search(self, query):
+            assert query.keyword == "DoNotExport 后端"
+            return JobSearchResult(**query.model_dump())
+
+    class Model:
+        async def chat(self, messages, *_):
+            if isinstance(messages[-1], ToolMessage):
+                return AIMessage(content="DoNotExport final answer")
+            return AIMessage(content="请先连接 BOSS 直聘，再查询岗位。")
+
+    application.state.boss_jobs = Boss()
+    application.state.agent_model = Model()
+    with TestClient(application) as client:
+        response = client.post("/api/agent/chat", json={"message": "查上海 DoNotExport 后端全职岗位"})
+        assert response.status_code == 200, response.text
+        trace_id = response.json()["trace_id"]
+        assert trace_id == response.headers["X-Trace-ID"]
+        assert response.json()["trace_url"].endswith(f"/project/agent-test/traces/{trace_id}")
+        session_id = response.json()["session_id"]
+        _, history, _ = application.state.agent_sessions.begin(session_id, context=None)
+        assert history[-1].additional_kwargs["trace_id"] == trace_id
+        application.state.agent_sessions.finish(session_id, None, None)
+
+        invalid = client.post("/api/agent/chat", json={})
+        assert invalid.status_code == 422
+        assert invalid.headers["X-Trace-ID"] != trace_id
+        spans = exporter.get_finished_spans()
+        trace = [span for span in spans if format(span.context.trace_id, "032x") == trace_id]
+        root = next(span for span in trace if span.parent is None)
+        assert root.attributes[PREFIX + "request_id"] == response.headers["X-Request-ID"]
+        assert root.attributes[PREFIX + "first_deviation_code"] == BOSS_SEARCH_SKIPPED
+        assert root.attributes[PREFIX + "first_deviation_corrected"] is True
+        assert root.attributes[PREFIX + "outcome"] == "recovered"
+        decision = next(span for span in trace if span.name == "agent.model"
+                        and span.attributes.get(PREFIX + "expected_tool") == "search_boss_jobs")
+        assert decision.attributes[PREFIX + "action"] == "direct_answer"
+        assert any(span.name == "agent.intent" for span in trace)
+        assert any(span.name == "agent.tool.search_boss_jobs" and span.attributes[PREFIX + "tool_status"] == "success"
+                   for span in trace)
+        assert all("DoNotExport" not in span.to_json() and "请先连接" not in span.to_json() for span in trace)
+        failure = next(span for span in spans if span.parent is None
+                       and format(span.context.trace_id, "032x") == invalid.headers["X-Trace-ID"])
+        assert failure.status.status_code == StatusCode.ERROR
+        assert failure.attributes[PREFIX + "error_code"] == "INPUT_INVALID"
+
+
+def test_trace_records_model_retry_and_skipped_reference(settings, monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    application = create_app(settings)
+    context = add_resume(application)
+    calls = []
+    draft = {
+        "overview": "Sensitive model output",
+        "resume_suggestions": [{
+            "priority": "高", "target": "项目经历", "reason": "说明实际职责", "action": "补充接口说明",
+            "source_ids": [], "jd_quote": "Python",
+        }],
+        "learning_suggestions": [{
+            "priority": "高", "topic": "练习", "task": "完成练习", "deliverable": "结果",
+            "jd_quote": "This quotation does not appear in the job.",
+        }],
+    }
+
+    def complete(request):
+        payload = json.loads(request.content)
+        calls.append(payload)
+        content = "{before retry" if len(calls) == 1 else json.dumps(draft)
+        return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": content}}],
+                                         "usage": {"prompt_tokens": 32, "completion_tokens": 12, "total_tokens": 44}})
+
+    class Boss:
+        async def search(self, query):
+            return JobSearchResult(**query.model_dump(), jobs=sample_jobs(3, internship=True))
+
+    application.state.model = ModelClient(settings, transport=httpx.MockTransport(complete))
+    application.state.boss_jobs = Boss()
+    with TestClient(application) as client:
+        result = client.post("/api/agent/chat", json={
+            **context, "message": "先查上海 Python 后端实习，再按第二个岗位给我简历修改建议",
+        })
+        assert result.status_code == 200
+        assert result.json()["tool_steps"][1]["status"] == "success"
+        assert result.json()["advice_results"][0]["resume_suggestions"][0]["jd_quote"] == "Python"
+    spans = exporter.get_finished_spans()
+    assert {span.name for span in spans if span.attributes.get(PREFIX + "specialist")} == {
+        "agent.job_search_agent", "agent.career_agent",
+    }
+    attempts = sorted((span for span in spans if span.name == "llm_calls"),
+                      key=lambda span: span.attributes[PREFIX + "attempt"])
+    assert len(attempts) == 2
+    assert attempts[0].attributes[PREFIX + "will_retry"] is True
+    assert attempts[1].attributes[PREFIX + "result_status"] == "success"
+    for span, phase in zip(attempts, ("json_parse", "validated"), strict=True):
+        assert span.attributes[PREFIX + "validation_stage"] == phase
+        assert span.attributes[PREFIX + "total_tokens"] == 44
+        assert span.attributes[PREFIX + "prompt_version"]
+        assert span.attributes[PREFIX + "output_chars"] > 0
+    detailed_error = next(span for span in spans if span.name == "error_trace"
+                          and span.attributes.get(PREFIX + "error_code") == "UNSUPPORTED_JD_QUOTE")
+    assert detailed_error.parent.span_id == attempts[1].parent.span_id
+    assert detailed_error.attributes[PREFIX + "field_path"] == "learning_suggestions[0].jd_quote"
+    assert detailed_error.attributes[PREFIX + "resolution"] == "suggestion_skipped"
+    evidence = next(span for span in spans if span.name == "state_changes"
+                    and span.attributes[PREFIX + "stage"] == "advice_evidence")
+    assert evidence.attributes[PREFIX + "kept_resume_suggestions"] == 1
+    assert evidence.attributes[PREFIX + "skipped_learning_suggestions"] == 1
+    reference = next(span for span in spans if span.name == "state_changes"
+                     and span.attributes[PREFIX + "stage"] == "job_reference")
+    assert reference.attributes[PREFIX + "job_index"] == 2
+    assert reference.attributes[PREFIX + "available_jobs"] == 3
+    final = next(span for span in spans if span.name == "final_result")
+    assert final.attributes[PREFIX + "completed_steps"] == "1,2"
+    assert final.attributes[PREFIX + "outcome"] == "recovered"
+    assert all("Sensitive model output" not in span.to_json()
+               and "before retry" not in span.to_json() for span in spans)
+
+
+def test_frontend_receipt_attaches_to_original_trace_and_is_owner_bound(request, monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    app = request.getfixturevalue("persistent_app")
+    app.state.settings.langfuse_secret_key = SecretStr("trace-receipt-test-secret")
+
+    class Model:
+        async def chat(self, *_):
+            return AIMessage(content="你好")
+
+    app.state.agent_model = Model()
+    with TestClient(app) as client:
+        account(client)
+        response = client.post("/api/agent/chat", json={"message": "你好"})
+        assert response.status_code == 200
+        token = response.headers["X-Trace-Receipt"]
+        trace_id = response.headers["X-Trace-ID"]
+        accepted = client.post("/api/agent/trace-receipt", json={"token": token})
+        assert accepted.status_code == 204
+        account(client, 2)
+        rejected = client.post("/api/agent/trace-receipt", json={"token": token})
+        assert rejected.status_code == 400
+    spans = exporter.get_finished_spans()
+    root = next(span for span in spans if format(span.context.trace_id, "032x") == trace_id and span.parent is None)
+    receipt = next(span for span in spans if span.name == "final_result.receipt")
+    assert receipt.parent.span_id == root.context.span_id
+    assert receipt.context.trace_id == root.context.trace_id
+    assert receipt.attributes[PREFIX + "delivery"] == "frontend_response_received"

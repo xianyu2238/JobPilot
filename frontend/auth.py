@@ -126,6 +126,8 @@ def require_login(base):
 
 
 def account_page(base):
+    from frontend.boss_connection import render_boss_connection
+
     st.title("账户设置")
     st.caption("登录账户与简历中的姓名、联系方式分别保存。")
     st.text("登录邮箱：" + st.session_state.auth_user["email"])
@@ -153,3 +155,7 @@ def account_page(base):
                 logout_state("密码已修改，请使用新密码登录。")
             except api.APIError as exc:
                 st.error(str(exc))
+
+    st.divider()
+    st.subheader("BOSS 直聘")
+    render_boss_connection(base)

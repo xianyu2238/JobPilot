@@ -1,1 +1,1 @@
-"""LangGraph assistant state, guarded graph, prompts and resume-reading tool."""
+"""LangGraph Main Agent, specialist agents, task plans, and tools."""

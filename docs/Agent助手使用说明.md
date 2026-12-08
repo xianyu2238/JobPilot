@@ -1,6 +1,6 @@
 # Agent 助手：简历读取路径
 
-Agent 先用高精度正则识别明确请求，未命中时融合 Pattern、BGE-M3 意图示例和结构化 LLM 输出。包含多个任务时，Planner 根据参数和依赖关系安排顺序，LangGraph 调用现有工具执行。可展开「工具执行记录」查看识别依据、计划、完成状态及失败原因。
+Main Agent 先用高精度正则识别明确请求，未命中时融合 Pattern、BGE-M3 意图示例和结构化 LLM 输出。包含多个任务时，Planner 根据参数和依赖关系安排顺序，依次委托 Career Agent、Job Search Agent 或 Interview Coach Agent 执行相应步骤。可展开「工具执行记录」查看识别依据、计划和完成状态。Langfuse Trace 中的 `agent.career_agent`、`agent.job_search_agent` 和 `agent.interview_coach_agent` 显示实际执行的专业 Agent。
 
 组合计划缺少信息时会随对话保存。直接回复缺少的城市、岗位类型或岗位序号即可继续；已完成的步骤复用原结果。从历史记录继续本次对话也能恢复。发送「取消计划」可以结束等待。
 
@@ -92,4 +92,4 @@ JOBPILOT_AGENT_MAX_TOOL_CALLS=4
 
 2026-11-04 使用当前配置的 `qwen3.8-flash` 实测：新会话问候未调用工具；合成项目经历读取成功；技能追问强制刷新成功，并读取到 Python（applied）与 Redis（planned）。这些结果验证接口兼容性及本次样例，不代表已完成人工准确性全面验收。
 
-图的实现参考 [LangGraph 官方 Quickstart](https://docs.langchain.com/oss/python/langgraph/quickstart)，采用 StateGraph 的节点与条件边组织 Agent/ToolNode 循环。
+Main Agent 使用 StateGraph 的节点和条件边调度对话、计划和题库检索，专业 Agent 在各自的子图运行所属工具。图的实现参考 [LangGraph 官方 Quickstart](https://docs.langchain.com/oss/python/langgraph/quickstart)。

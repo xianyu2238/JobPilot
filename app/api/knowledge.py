@@ -12,10 +12,12 @@ from pydantic import BaseModel, Field
 from app.core.embeddings import EmbeddingClient, is_local_endpoint
 from app.core.errors import AppError
 from app.models.knowledge import KnowledgeDocument, KnowledgeIndexJob, KnowledgePage
-from app.services.knowledge_import import import_pdf
+from app.services.knowledge_import import MEDIA_TYPES, import_document
+from app.services.knowledge_markdown import decode_markdown
 
 
 PDF_UPLOAD_MAX_PAGES = 150
+EXTENSIONS = {media_type: suffix for suffix, media_type in MEDIA_TYPES.items()}
 router = APIRouter(prefix="/api/knowledge", tags=["knowledge"])
 DocumentStatus = Literal["pending", "processing", "ready", "failed"]
 
@@ -39,8 +41,9 @@ def display_filename(value, media_type):
         char in "/\\" or ord(char) < 32 or ord(char) == 127 for char in filename
     ):
         raise AppError(422, "KNOWLEDGE_FILENAME_INVALID", "文件名不能为空，也不能包含路径分隔符或控制字符。")
-    if media_type == "application/pdf" and not filename.lower().endswith(".pdf"):
-        filename += ".pdf"
+    suffix = EXTENSIONS.get(media_type)
+    if suffix and not filename.lower().endswith(suffix):
+        filename += suffix
     if len(filename) > 255:
         raise AppError(422, "KNOWLEDGE_FILENAME_INVALID", "文件名不能超过 255 个字符。")
     return filename
@@ -65,6 +68,7 @@ def document_for_owner(session, owner, document_id):
 def document_summary(row):
     return {
         "id": row.id, "filename": row.filename, "topic": row.topic, "status": row.status,
+        "media_type": row.media_type, "line_count": row.parse_info.get("line_count"),
         "page_count": row.page_count, "chunk_count": row.chunk_count, "indexed_at": row.indexed_at,
     }
 
@@ -111,28 +115,30 @@ def upload_document(
     settings = request.app.state.settings
     validate_topic(topic)
     filename = PureWindowsPath(file.filename or "").name
-    if not filename or len(filename) > 255 or not filename.lower().endswith(".pdf"):
-        raise AppError(422, "KNOWLEDGE_FILE_INVALID", "请选择文件名不超过 255 个字符的 PDF。")
+    suffix = PureWindowsPath(filename).suffix.lower()
+    if len(filename) > 255 or suffix not in MEDIA_TYPES:
+        raise AppError(422, "KNOWLEDGE_FILE_INVALID", "请选择文件名不超过 255 个字符的 PDF 或 Markdown（.md）。")
     limit = settings.max_file_mb * 1024 * 1024
     payload = file.file.read(limit + 1)
     if len(payload) > limit:
-        raise AppError(413, "FILE_TOO_LARGE", f"单份 PDF 不能超过 {settings.max_file_mb} MiB。")
-    if b"%PDF-" not in payload[:1024]:
+        raise AppError(413, "FILE_TOO_LARGE", f"单份资料不能超过 {settings.max_file_mb} MiB。")
+    if suffix == ".pdf" and b"%PDF-" not in payload[:1024]:
         raise AppError(422, "KNOWLEDGE_FILE_INVALID", "这份文件不是有效的 PDF。")
 
     client = EmbeddingClient(settings)
     if settings.embedding_dimensions != 1024 or not client.configured() or not is_local_endpoint(settings.embedding_base_url):
         raise AppError(503, "KNOWLEDGE_EMBEDDING_UNAVAILABLE", "请先配置并启动本地向量服务。")
     try:
-        return import_pdf(
-            request.app.state.database, client, owner, filename, payload, max_pages=PDF_UPLOAD_MAX_PAGES, topic=topic,
+        return import_document(
+            request.app.state.database, client, owner, filename, payload, suffix,
+            max_pages=PDF_UPLOAD_MAX_PAGES, topic=topic,
         )
     except FileDataError:
         raise AppError(422, "KNOWLEDGE_FILE_INVALID", "PDF 文件损坏或无法读取。") from None
     except ValueError as exc:
         raise AppError(422, "KNOWLEDGE_IMPORT_FAILED", str(exc)) from None
     except OSError:
-        raise AppError(503, "FILE_STORE_UNAVAILABLE", "无法保存这份 PDF，请稍后重试。") from None
+        raise AppError(503, "FILE_STORE_UNAVAILABLE", "无法保存这份资料，请稍后重试。") from None
 
 
 @router.patch("/documents")
@@ -198,9 +204,34 @@ def document_file(request: Request, document_id: str):
     owner = owner_id(request)
     with request.app.state.database.transaction() as session:
         row = document_for_owner(session, owner, document_id)
-        root = Path(request.app.state.settings.data_directory).resolve()
-        owner_root = root / "knowledge" / owner
-        path = (root / row.storage_key).resolve()
-        if not path.is_relative_to(owner_root) or not path.is_file():
-            raise AppError(404, "KNOWLEDGE_FILE_NOT_FOUND", "原文件不可用。")
+        path = original_path(request, owner, row)
         return FileResponse(path, media_type=row.media_type, filename=row.filename)
+
+
+def original_path(request, owner, row):
+    root = Path(request.app.state.settings.data_directory).resolve()
+    owner_root = root / "knowledge" / owner
+    path = (root / row.storage_key).resolve()
+    if not path.is_relative_to(owner_root) or not path.is_file():
+        raise AppError(404, "KNOWLEDGE_FILE_NOT_FOUND", "原文件不可用。")
+    return path
+
+
+@router.get("/documents/{document_id}/text")
+def document_text(
+    request: Request, document_id: str, start: int = Query(1, ge=1), limit: int = Query(120, ge=1, le=200),
+):
+    owner = owner_id(request)
+    with request.app.state.database.transaction() as session:
+        row = document_for_owner(session, owner, document_id)
+        if row.media_type != MEDIA_TYPES[".md"]:
+            raise AppError(404, "KNOWLEDGE_TEXT_NOT_FOUND", "这份资料没有 Markdown 原文。")
+        path = original_path(request, owner, row)
+    try:
+        lines = decode_markdown(path.read_bytes()).splitlines()
+    except (OSError, ValueError):
+        raise AppError(404, "KNOWLEDGE_FILE_NOT_FOUND", "Markdown 原文件不可用。") from None
+    if start > len(lines):
+        raise AppError(404, "KNOWLEDGE_LINE_NOT_FOUND", "找不到这一行。")
+    end = min(start + limit - 1, len(lines))
+    return {"text": "\n".join(lines[start - 1:end]), "line_start": start, "line_end": end}

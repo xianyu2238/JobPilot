@@ -112,7 +112,7 @@ def test_resume_then_local_knowledge_obeys_the_dependency(client, application, m
             section_path=["Python 接口"], page_start=2, page_end=3, excerpt="面试题原文",
         )]
 
-    monkeypatch.setattr("app.agents.knowledge.search_knowledge", local)
+    monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", local)
     reply = client.post("/api/agent/chat", json={
         **context, "message": "分析我的简历，然后用我的题库补充适合的面试资料",
     })

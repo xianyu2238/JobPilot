@@ -169,7 +169,7 @@ class EditAdvice(Schema):
     reason: str
     action: str
     original_quote: str | None = None
-    jd_quote: str
+    jd_quote: str | None
 
 
 class LearningAdvice(Schema):

@@ -3,10 +3,12 @@
 import streamlit as st
 
 from frontend.api_client import APIError, request
-from frontend.agent_trace import render_agent_trace
+from frontend.agent_trace import render_agent_trace, render_trace_link
 from frontend.job_cards import render_job_cards
 from frontend.advice_results import render_advice_results
 from frontend.knowledge_sources import render_knowledge_sources
+from frontend.boss_connection import boss_prompt_resolved, render_boss_connection
+from frontend.interview import render_interview_offer, render_report_actions
 
 
 def render_agent_chat(base):
@@ -17,7 +19,7 @@ def render_agent_chat(base):
     title, actions = st.columns([4, 1])
     with title:
         st.title("Agent 助手")
-        st.caption("直接提问，助手会识别岗位查询、简历建议和知识库检索。")
+        st.caption("直接提问，助手会识别岗位查询、简历建议、知识库检索和模拟面试。")
     with actions:
         if st.button("新建对话", key="agent_new_chat", width="stretch"):
             state.agent_messages = []
@@ -76,33 +78,42 @@ def render_agent_chat(base):
             st.markdown(
                 "- 查一下上海 Python 后端全职岗位的薪资\n"
                 "- 针对 Python 后端工程师，给我简历修改建议\n"
-                "- 滑动窗口记忆怎么只保留最近一轮对话？"
+                "- 根据我的简历，模拟一场 AI Agent 开发工程师面试"
             )
 
     for index, message in enumerate(state.agent_messages):
+        following = state.agent_messages[index + 1] if index + 1 < len(state.agent_messages) else {}
+        resolved = boss_prompt_resolved(message, following)
         with st.chat_message(message["role"]):
-            st.markdown(message["content"])
+            if resolved:
+                st.caption("已连接 BOSS 直聘，原查询已继续。")
+            else:
+                st.markdown(message["content"])
             if message.get("job_cards"):
                 render_job_cards(message["job_cards"])
             if message.get("advice_results"):
                 render_advice_results(message["advice_results"])
             if message.get("knowledge_sources"):
                 render_knowledge_sources(base, message["knowledge_sources"], f"agent_source_{index}")
+            if message.get("interview_offer") is not None:
+                render_interview_offer(base, message["interview_offer"], state.get("agent_session_id"), index)
+            if interview_id := message.get("interview_result"):
+                render_report_actions(base, interview_id, f"chat_{interview_id}_{index}")
             if message.get("context_reset"):
                 st.caption("本轮上下文已更新，未沿用旧资料的对话历史。")
-            render_agent_trace(message)
-            if message.get("tool_steps"):
-                if any(step.get("code") in {"BOSS_LOGIN_REQUIRED", "BOSS_TIMEOUT", "BOSS_BROWSER_UNAVAILABLE"} for step in message["tool_steps"]):
-                    with st.expander("连接 BOSS直聘"):
-                        st.write("在本机项目目录运行以下命令，在打开的浏览器中登录或完成验证，然后回到终端按 Enter 保存会话，再重新提问。")
-                        st.code(".\\.venv\\Scripts\\python.exe scripts/boss_browser.py login", language="powershell")
-                        st.link_button("打开 BOSS直聘", "https://www.zhipin.com/")
+            render_agent_trace(message, resolved_boss=resolved)
+            if index == len(state.agent_messages) - 1 and state.get("agent_session_id"):
+                pending = next((step for step in message.get("tool_steps", []) if step.get("boss_query")), None)
+                if pending:
+                    render_boss_connection(base, session_id=state.agent_session_id,
+                                           query=pending["boss_query"], error_code=pending.get("code"))
 
     if state.get("agent_error"):
         error = state.agent_error
         st.error(error["message"])
         if error["request_id"]:
             st.caption("请求编号：" + error["request_id"])
+        render_trace_link(error.get("trace_id"), error.get("trace_url"))
         if error["code"] == "AGENT_SESSION_NOT_FOUND":
             st.warning("请点击「新建对话」，再重新发送问题。")
 
@@ -113,7 +124,11 @@ def render_agent_chat(base):
     retry = bool(state.get("agent_pending_request")) and st.button(
         "重试上一条消息", key="agent_retry",
     )
-    message = st.chat_input("输入问题…", key="agent_chat_input", max_chars=4000)
+    operation = state.get("boss_operation") or {}
+    session_id = state.get("agent_session_id")
+    connecting = bool(session_id and state.get("boss_polling") and operation.get("session_id") == session_id)
+    message = st.chat_input("等待 BOSS 连接…" if connecting else "输入问题…", key="agent_chat_input",
+                            max_chars=4000, disabled=connecting)
     if message and message.strip():
         text = message.strip()
         state.agent_messages.append({"role": "user", "content": text})
@@ -145,7 +160,10 @@ def render_agent_chat(base):
                                          "job_cards": response.get("job_cards", []),
                                          "advice_results": response.get("advice_results", []),
                                          "knowledge_sources": response.get("knowledge_sources", []),
+                                         "interview_offer": response.get("interview_offer"),
                                          "intent_trace": response.get("intent_trace", []),
+                                         "trace_id": response.get("trace_id"),
+                                         "trace_url": response.get("trace_url"),
                                          "plan": response.get("plan", []),
                                          "pending_clarification": response.get("pending_clarification"),
                                          "context_reset": response.get("context_reset", False)})
@@ -153,5 +171,6 @@ def render_agent_chat(base):
             state.pop("agent_pending_request", None)
             state.pop("agent_error", None)
         except APIError as exc:
-            state.agent_error = {"message": str(exc), "code": exc.code, "request_id": exc.request_id}
+            state.agent_error = {"message": str(exc), "code": exc.code, "request_id": exc.request_id,
+                                 "trace_id": exc.trace_id, "trace_url": exc.trace_url}
         st.rerun()
