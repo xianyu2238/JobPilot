@@ -18,6 +18,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
 
 from app.schemas.interview import ReportNarrative
+from app.services.interview.questions import citation_label
 
 DIMENSIONS = {
     "correctness": "正确性", "completeness": "完整性", "logic": "逻辑性",
@@ -142,16 +143,11 @@ def render_report(report, questions, turns):
         by_question[turn["position"]].append(turn)
     for position, question in enumerate(questions):
         write(f'{position + 1}. {question["prompt"]}', heading)
-        source = question.get("citation")
-        source_text = question["source"]
+        sources = question.get("citations") or ([question["citation"]] if question.get("citation") else [])
         difficulty = {"basic": "基础", "medium": "中等", "advanced": "进阶"}[question["difficulty"]]
-        if source:
-            source_text += " · " + source["filename"] + " · " + " / ".join(source["section_path"])
-            if source["page_start"]:
-                source_text += f' · 第 {source["page_start"]} 页'
-            elif source.get("line_start"):
-                source_text += f' · 第 {source["line_start"]} 行'
-        write(f"来源 {source_text} · 难度 {difficulty}")
+        write(f"来源 {question['source']} · 难度 {difficulty}")
+        for source in sources:
+            write(citation_label(source))
         listing("关键知识点", question["key_points"])
         listing("评分标准", question["rubric"])
         if not by_question[position]:

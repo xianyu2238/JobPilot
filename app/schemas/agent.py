@@ -8,6 +8,7 @@ from app.schemas.business import Schema
 from app.schemas.jobs import BossSearchInput, JobCard
 from app.schemas.advice import AdviceResult
 from app.schemas.interview import InterviewOffer
+from app.schemas.memory import MemorySource
 
 
 class KnowledgeScope(Schema):
@@ -80,3 +81,4 @@ class AgentResponse(Schema):
     plan: list[PlanStep] = Field(default_factory=list)
     pending_clarification: str | None = None
     interview_offer: InterviewOffer | None = None
+    memory_sources: list[MemorySource] = Field(default_factory=list, max_length=3)

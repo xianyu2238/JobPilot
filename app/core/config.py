@@ -21,6 +21,15 @@ class Settings(BaseSettings):
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL"] = "INFO"
     database_url: SecretStr = Field(default=SecretStr(""))
     database_connect_timeout_seconds: int = Field(default=5, ge=1, le=30)
+    redis_url: SecretStr = SecretStr("")
+    memory_redis_timeout_seconds: float = Field(default=0.15, gt=0, le=2)
+    memory_short_ttl_seconds: int = Field(default=1800, ge=1)
+    memory_work_ttl_seconds: int = Field(default=7200, ge=1)
+    memory_snapshot_max_bytes: int = Field(default=262144, ge=1024, le=1048576)
+    memory_recent_turns: int = Field(default=12, ge=1, le=50)
+    memory_allow_remote_embeddings: bool = False
+    agent_context_window_tokens: int = Field(default=32768, ge=4096)
+    agent_output_tokens: int = Field(default=3000, ge=256, le=3000)
     data_directory: str = "data/documents"
     auth_session_hours: int = Field(default=24, ge=1, le=720)
     browser_origins: str = "http://127.0.0.1:8501,http://localhost:8501"

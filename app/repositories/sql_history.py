@@ -1,17 +1,27 @@
 """Owner-scoped job/analysis history and durable chat with expiring request leases."""
 
 import json
+import logging
+import time as clock
+from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from zoneinfo import ZoneInfo
 from uuid import uuid4
 
 from langchain_core.messages import AIMessage, HumanMessage
 from sqlalchemy import delete, or_, select, update
+from sqlalchemy.exc import SQLAlchemyError
 
 from app.core.errors import AppError
 from app.models.base import utc_now
 from app.models.knowledge import KnowledgeDocument
 from app.models.persistence import Analysis, ChatMessage, ChatSession, Job, Resume
+from app.models.agent_memory import MemoryNote
+from app.repositories.conversation_memory import ConversationMemory, restored_messages
+from app.schemas.memory import JobWork, PlanWork, ShortMemory
+from app.services.resume_service import hide_contacts
+
+logger = logging.getLogger("jobpilot.memory")
 
 
 def date_range(query, column, since, until):
@@ -106,9 +116,20 @@ class HistoryRepository:
                     "created_at": row.created_at.isoformat(), "result": row.result}
 
 
+@dataclass
+class ChatLease:
+    token: str
+    epoch: str
+    previous_epoch: str | None
+    last: int
+    state: dict
+    snapshot: ShortMemory
+
+
 class AgentSessions:
-    def __init__(self, db, user_id, timeout):
+    def __init__(self, db, user_id, timeout, redis=None):
         self.db, self.user_id, self.timeout = db, user_id, timeout
+        self.memory = ConversationMemory(user_id, redis)
         self.leases = {}
 
     def begin(self, session_id, context):
@@ -126,51 +147,171 @@ class AgentSessions:
                     raise AppError(409, "AGENT_SESSION_BUSY", "当前对话正在处理中，请等待完成。")
                 session.refresh(row)
                 reset = context is not None and row.context[:-1] != normalized
-                epoch = uuid4().hex if reset or not row.context else row.context[-1]
-                recent = list(session.scalars(select(ChatMessage).where(ChatMessage.session_id == row.id, ChatMessage.user_id == self.user_id)
-                    .order_by(ChatMessage.sequence.desc()).limit(24)))
-                history = [] if reset else [
-                    (HumanMessage if item.role == "user" else AIMessage)(content=item.content, additional_kwargs=item.details)
-                    for item in reversed(recent) if item.details.get("context_epoch") == epoch
-                ]
+                previous = row.context[-1] if row.context else None
+                epoch = uuid4().hex if reset or not previous else previous
+                state = dict(row.memory_state or {})
+                last = state.get("last_sequence")
+                if last is None:
+                    last = session.scalar(self.memory.messages(row.id).with_only_columns(ChatMessage.sequence)
+                                          .order_by(ChatMessage.sequence.desc()).limit(1)) or 0
+                started = clock.perf_counter()
+                snapshot = ShortMemory(messages=[]) if reset else self.memory.read(session, row, epoch, last)
+                logger.debug("memory_context duration_ms=%.2f messages=%s reset=%s",
+                             (clock.perf_counter() - started) * 1000, len(snapshot.messages), reset)
             else:
                 row = ChatSession(user_id=self.user_id, lease_token=token, lease_expires_at=now + timedelta(seconds=self.timeout + 30))
                 session.add(row)
                 session.flush()
-                reset, epoch, history = False, uuid4().hex, []
-            self.leases[row.id] = (token, epoch)
-            return row.id, history, reset
+                reset, epoch, previous = False, uuid4().hex, None
+                last, state, snapshot = 0, {}, ShortMemory(messages=[])
+            self.leases[row.id] = ChatLease(token, epoch, previous, last, state, snapshot)
+            return row.id, restored_messages(snapshot), reset
+
+    def summary(self, session_id):
+        return self.leases[session_id].snapshot.summary
+
+    def latest_assistant(self, session_id):
+        lease = self.leases[session_id]
+        with self.db.transaction() as session:
+            item = session.scalar(self.memory.messages(session_id).where(
+                ChatMessage.sequence == lease.last, ChatMessage.role == "assistant",
+                ChatMessage.details["context_epoch"].as_string() == lease.epoch,
+            ))
+            return AIMessage(content=item.content, additional_kwargs=item.details) if item else None
+
+    def previous_jobs(self, session_id):
+        lease = self.leases[session_id]
+        if lease.previous_epoch != lease.epoch:
+            return []
+        redis = self.memory.redis
+        sequence = lease.state.get("jobs")
+        if sequence and redis:
+            cached = redis.read("work", self.user_id, "job_search", f"{session_id}:{sequence}",
+                                version=[lease.epoch, sequence], schema=JobWork)
+            if cached is not None:
+                return [card.model_dump(mode="json") for card in cached.cards]
+        with self.db.transaction() as session:
+            query = self.memory.messages(session_id).where(
+                ChatMessage.details["context_epoch"].as_string() == lease.epoch,
+                ChatMessage.details["job_cards"].as_string().is_not(None),
+            )
+            if sequence:
+                query = query.where(ChatMessage.sequence == sequence)
+            item = session.scalar(query.order_by(ChatMessage.sequence.desc()).limit(1))
+            if item is None:
+                return []
+            lease.state["jobs"] = item.sequence
+            self.memory.publish_jobs(session_id, lease.epoch, item.sequence, item.details)
+            return [card.model_dump(mode="json") for card in self.memory.job_work(item.details, item.sequence).cards]
+
+    def previous_advice(self, session_id):
+        lease = self.leases[session_id]
+        recent = lease.snapshot.messages
+        if not recent:
+            return []
+        sequence = lease.state.get("advice")
+        if sequence is not None and sequence < recent[0].sequence:
+            return []
+        with self.db.transaction() as session:
+            query = self.memory.messages(session_id).with_only_columns(ChatMessage.details).where(
+                ChatMessage.sequence >= recent[0].sequence,
+                ChatMessage.details["context_epoch"].as_string() == lease.epoch,
+                ChatMessage.details["advice_results"].as_string().is_not(None),
+                ChatMessage.details["knowledge_scope"].as_string().is_(None),
+            )
+            if sequence is not None:
+                query = query.where(ChatMessage.sequence == sequence)
+            details = session.scalar(query.order_by(ChatMessage.sequence.desc()).limit(1))
+            return details.get("advice_results", []) if details else []
 
     def pending_plan(self, session_id):
+        lease = self.leases[session_id]
+        sequence = lease.state.get("plan")
+        if "plan" in lease.state and sequence is None:
+            return None
+        redis = self.memory.redis
+        task_id = lease.state.get("plan_id") or str(sequence)
+        work = redis.read("work", self.user_id, "resume_analysis", f"{session_id}:{task_id}",
+                          version=sequence, schema=PlanWork) if redis and sequence else None
         with self.db.transaction() as session:
-            details = session.scalar(select(ChatMessage.details).where(
-                ChatMessage.session_id == session_id, ChatMessage.user_id == self.user_id, ChatMessage.role == "assistant",
+            query = self.memory.messages(session_id).where(
+                ChatMessage.role == "assistant",
                 ChatMessage.details["interview_result"].as_string().is_(None),
-            ).order_by(ChatMessage.sequence.desc()).limit(1))
-            return details.get("pending_plan") if details else None
+            )
+            if sequence:
+                query = query.where(ChatMessage.sequence == (work.sequence if work and work.sequence == sequence else sequence))
+            item = session.scalar(query.order_by(ChatMessage.sequence.desc()).limit(1))
+            checkpoint = item.details.get("pending_plan") if item else None
+            if checkpoint:
+                lease.state["plan"] = item.sequence
+                lease.state["plan_id"] = checkpoint.get("task_id") or str(item.sequence)
+                if redis and not work:
+                    redis.write("work", self.user_id, "resume_analysis", f"{session_id}:{lease.state['plan_id']}",
+                                version=item.sequence, payload=self.memory.plan_work(checkpoint, item.sequence))
+            return checkpoint
 
     def finish(self, session_id, context, messages, *, new_messages=2):
-        token, epoch = self.leases.pop(session_id)
+        lease = self.leases.pop(session_id)
+        epoch = lease.epoch
+        appended = []
         with self.db.transaction() as session:
             # Compare-and-update prevents a late old worker from committing over a new lease.
             claimed = session.execute(update(ChatSession).where(ChatSession.id == session_id, ChatSession.user_id == self.user_id,
-                ChatSession.lease_token == token).values(lease_token=None, lease_expires_at=None))
+                ChatSession.lease_token == lease.token, ChatSession.lease_expires_at > utc_now())
+                .values(lease_token=None, lease_expires_at=None))
             if claimed.rowcount != 1:
                 raise AppError(409, "AGENT_SESSION_BUSY", "本轮对话处理状态已变化，请重新加载。")
             row = session.get(ChatSession, session_id)
             if messages is not None:
-                last = session.scalar(select(ChatMessage.sequence).where(ChatMessage.session_id == session_id).order_by(ChatMessage.sequence.desc()).limit(1)) or 0
-                for sequence, message in enumerate(messages[-new_messages:], last + 1):
-                    session.add(ChatMessage(session_id=session_id, user_id=self.user_id, sequence=sequence,
+                for sequence, message in enumerate(messages[-new_messages:], lease.last + 1):
+                    appended.append(ChatMessage(session_id=session_id, user_id=self.user_id, sequence=sequence,
                         role="user" if isinstance(message, HumanMessage) else "assistant", content=message.content,
                         details={**message.additional_kwargs, "context_epoch": epoch}))
-                if last == 0:
+                session.add_all(appended)
+                if lease.last == 0:
                     row.title = messages[-2].content[:100]
                 if context is not None:
                     row.context = json.loads(json.dumps(context)) + [epoch]
+                state = dict(lease.state) if lease.previous_epoch == epoch else {
+                    key: value for key, value in lease.state.items() if key in {"plan", "plan_id"}
+                }
+                snapshot = self.memory.advance(state, lease.snapshot, appended)
+                row.memory_state = state
                 row.updated_at = utc_now()
+                self.save_note(session, appended[-1])
             elif not session.scalar(select(ChatMessage.id).where(ChatMessage.session_id == session_id).limit(1)):
                 session.delete(row)
+        if appended and self.memory.redis and self.memory.redis.client is not None:
+            # Serialize publication with deletion and subsequent request claims.
+            try:
+                with self.db.transaction() as session:
+                    current = session.scalar(select(ChatSession).where(ChatSession.id == session_id,
+                        ChatSession.user_id == self.user_id).with_for_update())
+                    if current and (current.memory_state or {}).get("last_sequence") == appended[-1].sequence:
+                        self.memory.publish(session_id, epoch, appended[-1].sequence, snapshot, appended)
+                        previous_plan_id = lease.state.get("plan_id")
+                        if previous_plan_id and previous_plan_id != current.memory_state.get("plan_id"):
+                            self.memory.redis.delete("work", self.user_id, "resume_analysis",
+                                                     f"{session_id}:{previous_plan_id}")
+            except SQLAlchemyError:
+                logger.warning("memory_cache layer=short outcome=publish_check_failed")
+
+    def save_note(self, session, message):
+        tool_labels = {"search_boss_jobs": "岗位搜索", "suggest_resume_changes": "简历修改建议",
+                       "create_learning_plan": "求职学习计划"}
+        labels = [tool_labels[step["tool"]] for step in message.details.get("tool_steps", [])
+                  if step.get("status") == "success" and step.get("tool") in tool_labels]
+        if not labels or message.details.get("pending_plan") or message.details.get("knowledge_scope"):
+            return
+        cards = message.details.get("job_cards") or []
+        if cards:
+            labels.append("岗位 " + "、".join(card["title"] for card in cards))
+        for result in message.details.get("advice_results", []):
+            if result.get("basis") in {"role", "job_card"} and result.get("target"):
+                labels.append("目标 " + result["target"])
+        session.flush()
+        session.add(MemoryNote(user_id=self.user_id, chat_message_id=message.id,
+                               content=hide_contacts("；".join(labels))[:1200]))
 
     def delete(self, session_id):
         with self.db.transaction() as session:
@@ -181,3 +322,10 @@ class AgentSessions:
                 or_(ChatSession.lease_token.is_(None), ChatSession.lease_expires_at <= utc_now())).execution_options(synchronize_session=False))
             if removed.rowcount != 1:
                 raise AppError(409, "AGENT_SESSION_BUSY", "对话仍在处理中，请稍后删除。")
+        if redis := self.memory.redis:
+            redis.delete("short", self.user_id, session_id)
+            state = row.memory_state or {}
+            if sequence := state.get("jobs"):
+                redis.delete("work", self.user_id, "job_search", f"{session_id}:{sequence}")
+            if task_id := state.get("plan_id"):
+                redis.delete("work", self.user_id, "resume_analysis", f"{session_id}:{task_id}")

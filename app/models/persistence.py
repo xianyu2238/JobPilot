@@ -138,6 +138,7 @@ class ChatSession(Timestamps, Base):
     user_id: Mapped[str] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"))
     title: Mapped[str] = mapped_column(String(200), default="新对话")
     context: Mapped[list[Any]] = mapped_column(DOCUMENT, default=list)
+    memory_state: Mapped[dict[str, Any] | None] = mapped_column(DOCUMENT)
     # Expiring request leases can recover from a crashed worker or service restart.
     lease_token: Mapped[str | None] = mapped_column(String(64))
     lease_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))

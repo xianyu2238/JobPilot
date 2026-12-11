@@ -5,6 +5,7 @@ import time
 from fastapi import APIRouter, Request, Response
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field
+from starlette.concurrency import run_in_threadpool
 
 from app.agents.graph import chat
 from app.agents.job_search_agent import JobSearchAgent
@@ -47,10 +48,11 @@ async def agent_chat(body: AgentInput, request: Request):
 @router.post("/sessions/{session_id}/boss/resume", response_model=AgentResponse)
 async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
     repository = sessions(request)
-    _, history, _ = repository.begin(session_id, None)
+    _, history, _ = await run_in_threadpool(repository.begin, session_id, None)
     committed = None
     try:
-        recent = history[-1] if history else None
+        recent = (await run_in_threadpool(repository.latest_assistant, session_id)
+                  if hasattr(repository, "latest_assistant") else history[-1] if history else None)
         metadata = recent.additional_kwargs if isinstance(recent, AIMessage) else {}
         trace_fields(previous_trace_id=metadata.get("trace_id"))
         query = body.model_dump()
@@ -82,7 +84,7 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
         return AgentResponse(session_id=session_id, answer=answer, tool_steps=steps, job_cards=result.jobs,
                              pending_clarification=clarification, **reference)
     finally:
-        repository.finish(session_id, None, committed, new_messages=1)
+        await run_in_threadpool(repository.finish, session_id, None, committed, new_messages=1)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)

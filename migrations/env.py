@@ -7,6 +7,7 @@ from app.core.database import build_engine, database_url
 from app.models.base import Base
 import app.models.knowledge  # noqa: F401 -- registers knowledge and persistence metadata
 import app.models.interview  # noqa: F401 -- registers interview metadata
+import app.models.agent_memory  # noqa: F401 -- registers memory metadata
 from app.models.vector import Vector
 
 config = context.config

@@ -11,6 +11,7 @@ from app.agents.prompts import SYSTEM_PROMPT
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.telemetry import failed_output_preview, llm_response_fields, model_failure, observe, prompt_version, set_fields
+from app.services.context_memory import fit_chat_messages
 
 logger = logging.getLogger("jobpilot.agent_model")
 PROMPT_VERSION = prompt_version(SYSTEM_PROMPT)
@@ -27,16 +28,21 @@ class AgentModel:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise AppError(504, "AGENT_TIMEOUT", "助手处理超时，请稍后重试。")
+        bounded, input_estimate, dropped = fit_chat_messages(
+            convert_to_openai_messages(messages), tools, settings.agent_context_window_tokens - settings.agent_output_tokens,
+        )
         body = {
             "model": settings.llm_model,
-            "messages": convert_to_openai_messages(messages),
-            "tools": tools, "tool_choice": "required" if require_tool else "auto", "stream": False, "max_tokens": 3000,
+            "messages": bounded,
+            "tools": tools, "tool_choice": "required" if require_tool else "auto", "stream": False,
+            "max_tokens": settings.agent_output_tokens,
             "temperature": 0,
         }
         if settings.llm_model.rsplit("/", 1)[-1].casefold().startswith("qwen"):
             body["enable_thinking"] = settings.llm_enable_thinking
         with observe("llm_calls", "generation", model=settings.llm_model,
-                     prompt_version=PROMPT_VERSION, attempt=1, request_messages=len(messages),
+                     prompt_version=PROMPT_VERSION, attempt=1, request_messages=len(bounded),
+                     input_token_estimate=input_estimate, dropped_turns=dropped,
                      input_chars=sum(len(item["content"]) for item in body["messages"]
                                      if isinstance(item.get("content"), str)),
                      offered_tool_count=len(tools), tool_required=require_tool) as span:

@@ -60,18 +60,45 @@ class InterviewProfile(Schema):
     role_requirements: list[Point] = Field(max_length=12)
 
 
-class Question(Schema):
-    prompt: str = Field(min_length=8, max_length=500)
-    kind: Literal["technical", "project"]
-    difficulty: Literal["basic", "medium", "advanced"]
+class QuestionAnswer(Schema):
     reference_answer: str = Field(min_length=8, max_length=1800)
     key_points: list[Point] = Field(min_length=1, max_length=8)
     rubric: list[Point] = Field(min_length=1, max_length=8)
+
+
+class Question(QuestionAnswer):
+    prompt: str = Field(min_length=8, max_length=500)
+    kind: Literal["technical", "project"]
+    difficulty: Literal["basic", "medium", "advanced"]
     source_id: str | None = Field(default=None, max_length=64)
+
+
+QuestionNumber = Annotated[int, Field(ge=1, le=12)]
+RelatedQuestions = Annotated[list[QuestionNumber], Field(min_length=2, max_length=12)]
 
 
 class QuestionDraft(Schema):
     questions: list[Question] = Field(min_length=2, max_length=12)
+    related_answers: list[RelatedQuestions] = Field(default_factory=list, max_length=6)
+
+
+class AnswerPosition(Schema):
+    question_number: QuestionNumber
+    statement: str = Field(min_length=1, max_length=600)
+
+
+class AnswerConflict(Schema):
+    point: Point
+    positions: list[AnswerPosition] = Field(min_length=2, max_length=12)
+
+
+class FusedAnswer(QuestionAnswer):
+    question_number: QuestionNumber
+    conflicts: list[AnswerConflict] = Field(max_length=8)
+
+
+class AnswerFusion(Schema):
+    answers: list[FusedAnswer] = Field(min_length=1, max_length=6)
 
 
 class Competencies(Schema):

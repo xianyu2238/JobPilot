@@ -17,6 +17,7 @@ from app.models.base import utc_now
 from app.models.interview import InterviewReport, InterviewSession
 from app.repositories.interviews import InterviewRepository
 from app.schemas.interview import InterviewListItem, InterviewReportSummary, InterviewView
+from app.schemas.memory import InterviewWork
 from app.services.interview.checkpoint import InterviewCheckpoints
 from app.services.resume_service import hide_contacts
 
@@ -24,8 +25,9 @@ logger = logging.getLogger("jobpilot.interview")
 
 
 class Interviews:
-    def __init__(self, database, settings):
+    def __init__(self, database, settings, memory=None):
         self.database, self.settings = database, settings
+        self.memory = memory
         self.checkpoints = InterviewCheckpoints(database, settings.data_directory)
         self.sqlite_lock = RLock()
 
@@ -105,7 +107,13 @@ class Interviews:
                 snapshot = graph.get_state(config)
                 state = snapshot.values
 
-            repository.sync(sql, row, state)
+            checkpoint_id = snapshot.config["configurable"].get("checkpoint_id")
+            version = [row.thread_id, checkpoint_id]
+            cache = self.memory
+            cached = cache.read("work", repository.user_id, "interview", row.id,
+                version=version, schema=InterviewWork) if cache and not action and not initialize and checkpoint_id else None
+            if cached is None or cached.thread_id != row.thread_id or cached.status != row.status:
+                repository.sync(sql, row, state)
             try:
                 report = repository.save_report(sql, row, state)
             except (AppError, OSError) as error:
@@ -114,7 +122,19 @@ class Interviews:
                 self.diagnose(error, interview_id, "pdf")
                 message = "报告评价已保存，PDF 暂时无法生成，可以重试。"
                 report = None
-            return self.view(row, snapshot, report, message)
+            view = self.view(row, snapshot, report, message)
+            work = InterviewWork(
+                thread_id=row.thread_id,
+                current_question_id=repository.question_id(row, view.current_number - 1) if view.current_number else None,
+                completed_questions=min(row.question_count, state.get("position", 0) + bool(state.get("question_review"))),
+                status=row.status,
+            )
+        if cache and checkpoint_id:
+            if view.status == "completed":
+                cache.delete("work", repository.user_id, "interview", interview_id)
+            else:
+                cache.write("work", repository.user_id, "interview", interview_id, version=version, payload=work)
+        return view
 
     @staticmethod
     def seed(row):

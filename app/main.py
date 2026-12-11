@@ -37,10 +37,12 @@ from app.services.interview.session import Interviews
 from app.api.auth import BROWSER_SESSION_PATH, router as auth_router
 from app.api.history import router as history_router
 from app.api.knowledge import router as knowledge_router
+from app.api.memory import router as memory_router
 from app.core.database import Database
 from app.services.auth_service import AuthService
 from app.repositories.sql_resume import ResumeRepository
 from app.repositories.sql_history import AgentSessions, HistoryRepository
+from app.repositories.redis_memory import RedisMemory
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -49,6 +51,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     database = Database(settings) if settings.database_url.get_secret_value() else None
     provider = trace_provider(settings)
     tracer = provider.get_tracer("jobpilot.agent") if provider else None
+    memory = RedisMemory(settings)
 
     @asynccontextmanager
     async def lifespan(_):
@@ -56,6 +59,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             yield
         finally:
             application.state.boss_connections.close()
+            await run_in_threadpool(memory.close)
             if provider:
                 await run_in_threadpool(provider.shutdown)
             if database:
@@ -70,7 +74,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.settings = settings
     application.state.trace_tracer = tracer
     application.state.database = database
-    application.state.interviews = Interviews(database, settings) if database else None
+    application.state.memory = memory
+    application.state.interviews = Interviews(database, settings, memory) if database else None
     application.state.auth = AuthService(database, settings) if database else None
     application.state.store = MemoryRepository(settings.store_capacity, settings.store_ttl_seconds)
     application.state.model = ModelClient(settings)
@@ -120,7 +125,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         request.state.user = user
                         request.state.store = ResumeRepository(database, user.id, settings.data_directory)
                         request.state.history = HistoryRepository(database, user.id)
-                        request.state.sessions = AgentSessions(database, user.id, settings.agent_timeout_seconds)
+                        request.state.sessions = AgentSessions(database, user.id, settings.agent_timeout_seconds, memory)
                         request.state.generator = ResumeGenerationService(settings, request.state.store)
                         request.state.generator.transport = application.state.resume_generator.transport
                         request.state.generator._lock = application.state.resume_generator._lock
@@ -172,6 +177,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.include_router(history_router)
     application.include_router(knowledge_router)
     application.include_router(interviews_router)
+    application.include_router(memory_router)
     return application
 
 

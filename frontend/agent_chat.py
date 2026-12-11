@@ -95,6 +95,9 @@ def render_agent_chat(base):
                 render_advice_results(message["advice_results"])
             if message.get("knowledge_sources"):
                 render_knowledge_sources(base, message["knowledge_sources"], f"agent_source_{index}")
+            for source in message.get("memory_sources", []):
+                if source["kind"] == "interview":
+                    render_report_actions(base, source["source_id"], f"memory_{index}_{source['id']}")
             if message.get("interview_offer") is not None:
                 render_interview_offer(base, message["interview_offer"], state.get("agent_session_id"), index)
             if interview_id := message.get("interview_result"):
@@ -157,6 +160,7 @@ def render_agent_chat(base):
             state.agent_session_id = response["session_id"]
             state.agent_messages.append({"role": "assistant", "content": response["answer"],
                                          "tool_steps": response["tool_steps"],
+                                         "memory_sources": response.get("memory_sources", []),
                                          "job_cards": response.get("job_cards", []),
                                          "advice_results": response.get("advice_results", []),
                                          "knowledge_sources": response.get("knowledge_sources", []),

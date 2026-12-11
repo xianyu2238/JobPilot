@@ -96,6 +96,16 @@ Copy-Item .env.example .env
 | `GET /api/interviews/{id}/report.pdf` | 按用户权限下载 PDF |
 | `POST /api/interviews/{id}/learning-plan` | Career Agent 生成针对性学习计划 |
 
+## 分层记忆
+
+更新依赖后运行 `alembic upgrade head`。如需启用 Redis，在本地启动实例并设置 `JOBPILOT_REDIS_URL=redis://127.0.0.1:6379/0`。使用 Docker 时可运行 `docker run --rm --name jobpilot-redis -p 127.0.0.1:6379:6379 redis:7`。近期对话和任务进度分别缓存 30 分钟和 2 小时。Redis 不可用时，聊天、岗位计划和面试从已提交的数据库记录或检查点继续。
+
+在「账户设置 → 跨会话求职偏好」中保存默认城市、岗位方向、求职类型和技术方向，也可发送「长期记住：城市是上海，求职类型是实习」。清空字段并保存可删除偏好。本轮明确指定的条件优先。发送「回顾历史模拟面试」或「回顾之前的任务」可查询记忆摘要。
+
+长期摘要的语义检索使用 PostgreSQL 的 pgvector 和项目配置的 1024 维 Embedding 模型，默认使用本机 Embedding。需要把脱敏摘要交给已配置的远程服务时，在本地设置 `JOBPILOT_MEMORY_ALLOW_REMOTE_EMBEDDINGS=true`。没有可用 Embedding 时，仍可以按文本匹配摘要或回顾最近的历史。
+
+设置 `JOBPILOT_TEST_REDIS_URL` 和 `JOBPILOT_TEST_DATABASE_URL` 后，运行 `pytest -q tests/test_memory_layers.py` 验证 Redis 回源、进度恢复和 pgvector 检索。
+
 ## Langfuse 跟踪
 
 本地部署 Langfuse v4 后，可在 `.env` 配置 `JOBPILOT_LANGFUSE_BASE_URL`、`JOBPILOT_LANGFUSE_PROJECT_ID` 和项目的 `JOBPILOT_LANGFUSE_PUBLIC_KEY`、`JOBPILOT_LANGFUSE_SECRET_KEY`，再重启后端。Agent 对话、BOSS 连接操作和查询恢复会生成 Trace。聊天及历史记录中可以展开「工具执行记录」进入 Langfuse。上报内容为执行路径、状态、计数和错误码。

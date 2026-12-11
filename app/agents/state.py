@@ -10,4 +10,5 @@ class AgentState(MessagesState):
     stop_reason: str
     job_cards: list[dict]
     job_search_performed: bool
+    job_search_condition: dict | None
     advice_results: list[dict]

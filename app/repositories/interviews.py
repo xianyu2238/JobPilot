@@ -11,7 +11,9 @@ from app.core.errors import AppError
 from app.models.base import utc_now
 from app.models.interview import InterviewAnswer, InterviewEvaluation, InterviewQuestion, InterviewReport, InterviewSession
 from app.models.persistence import ChatMessage, ChatSession
+from app.models.agent_memory import MemoryNote
 from app.services.interview.report import render_report
+from app.services.resume_service import hide_contacts
 
 
 class InterviewRepository:
@@ -128,6 +130,11 @@ class InterviewRepository:
         if existing is None:
             existing = InterviewReport(session_id=row.id, details=state["report"], pdf_key=key)
             sql.add(existing)
+            sql.flush()
+            details = existing.details
+            points = "；".join(details.get("weak_points") or [])
+            sql.add(MemoryNote(user_id=row.user_id, interview_id=row.id,
+                               content=hide_contacts(f"{row.role}模拟面试。{details['overview']} {points}")[:1200]))
         self.post_to_chat(sql, row, existing.details)
         return existing
 
@@ -153,4 +160,6 @@ class InterviewRepository:
         sql.add(ChatMessage(id=message_id, session_id=chat.id, user_id=self.user_id, sequence=last + 1,
                             role="assistant", content=content,
                             details={"context_epoch": chat.context[-1] if chat.context else None, "interview_result": row.id}))
+        if chat.memory_state:
+            chat.memory_state = {**chat.memory_state, "last_sequence": last + 1}
         chat.updated_at = utc_now()

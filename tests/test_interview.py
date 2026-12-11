@@ -229,6 +229,80 @@ def test_interview_keeps_rag_citation_and_unanswered_followup_on_early_finish(pe
             assert "混合检索题库.md" in text and followup["prompt"] in text
 
 
+def test_interview_fuses_duplicate_and_complementary_answers_with_sources(persistent_app, monkeypatch):
+    citations = [
+        {"id": "a", "filename": "资料甲.pdf", "section_path": ["缓存穿透"], "page_start": 2,
+         "excerpt": "缓存空值并设置短 TTL。该场景新增数据时主动删除空值缓存。"},
+        {"id": "b", "filename": "资料乙.pdf", "section_path": ["缓存穿透"], "page_start": 5,
+         "excerpt": "缓存空值；也可以用布隆过滤器。该场景新增数据时保留空值至过期。"},
+    ]
+    monkeypatch.setattr("app.agents.interview_graph.retrieve_questions", lambda *_: citations)
+
+    class FusionModel(InterviewModel):
+        def extract(self, schema, instructions, payload, *, validate=None, **kwargs):
+            data = json.loads(payload)
+            if schema.__name__ == "QuestionDraft":
+                questions = [
+                    ("如何处理高并发场景下的缓存穿透？", "缓存空值，设置短 TTL，新增时主动删除。", "a"),
+                    ("如何处理高并发场景下的缓存穿透？", "对不存在的键设置短时间的空值缓存。", "a"),
+                    ("不存在的键反复打到数据库，有哪些保护措施？", "缓存空值或用布隆过滤器，新增时等空值过期。", "b"),
+                    ("热点键刚失效时，如何处理缓存击穿？", "通过互斥锁限制同一热点数据的回源并发。", None),
+                ]
+                body = {"related_answers": [[1, 3]], "questions": [
+                    {"prompt": prompt, "kind": "technical", "difficulty": "basic", "reference_answer": answer,
+                     "key_points": ["缓存"], "rubric": ["说明方案"], "source_id": source}
+                    for prompt, answer, source in questions
+                ]}
+            elif schema.__name__ == "AnswerFusion":
+                group, = data["groups"]
+                assert [item["question_number"] for item in group["questions"]] == [1, 2, 3]
+                assert group["questions"][0]["citation"] == citations[0]
+                assert group["questions"][2]["citation"] == citations[1]
+                body = {"answers": [{
+                    "question_number": 1,
+                    "reference_answer": "缓存空值并设置短 TTL，或用布隆过滤器拦截不存在的键。",
+                    "key_points": ["短 TTL", "布隆过滤器"],
+                    "rubric": ["说明任一方案及适用条件", "合理解释新增数据时的处理取舍"],
+                    "conflicts": [{"point": "新增数据时如何处理空值", "positions": [
+                        {"question_number": 1, "statement": "主动删除空值缓存"},
+                        {"question_number": 3, "statement": "等待空值缓存过期"},
+                    ]}],
+                }]}
+                invalid = schema.model_validate(body)
+                invalid.answers[0].conflicts[0].positions[1].question_number = 4
+                with pytest.raises(ValueError, match="their own group"):
+                    validate(invalid)
+            else:
+                if schema.__name__ == "Evaluation":
+                    assert "布隆过滤器" in data["current"]["reference_answer"]
+                    assert data["answer_conflicts"][0]["positions"][1]["source"].startswith("资料乙.pdf")
+                    assert "说明任一方案及适用条件" in data["rubric"]
+                return super().extract(schema, instructions, payload, validate=validate, **kwargs)
+            result = schema.model_validate(body)
+            validate(result)
+            return result
+
+    persistent_app.state.model = FusionModel()
+    with TestClient(persistent_app) as client:
+        account(client)
+        save_resume(client)
+        created = client.post("/api/interviews", json={"role": "后端开发", "question_count": 2,
+                                                       "request_id": uuid4().hex})
+        assert created.status_code == 201, created.text
+        with persistent_app.state.database.transaction() as sql:
+            fused, distinct = sql.scalars(select(InterviewQuestion).order_by(InterviewQuestion.position)).all()
+            assert fused.details["citations"] == citations
+            assert fused.details["reference_answer"].count("布隆过滤器") == 1
+            assert "缓存击穿" in distinct.prompt
+        started = action(client, created.json(), "start")
+        reviewed = action(client, started, "answer", "用布隆过滤器减少数据库回源。")
+        completed = action(client, reviewed, "end")
+        pdf = client.get(completed["report"]["pdf_url"])
+        with pymupdf.open(stream=pdf.content, filetype="pdf") as document:
+            text = "".join(page.get_text() for page in document)
+        assert all(value in text for value in ("资料甲.pdf", "资料乙.pdf", "主动删除空值缓存", "等待空值缓存过期"))
+
+
 def test_postgres_hybrid_retrieval_respects_owner_topic_and_rerank(persistent_app, monkeypatch):
     database, settings = persistent_app.state.database, persistent_app.state.settings
     if database.engine.dialect.name != "postgresql":

@@ -237,7 +237,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                     if task.intent == "job_search":
                         job_cards = response.artifact["jobs"]
                         jobs_context["cards"] = job_cards
-                        outputs[task.id] = {"cards": job_cards}
+                        outputs[task.id] = {"cards": job_cards, "job_search_condition": args}
                         summary = f"取得 {len(job_cards)} 条岗位。"
                         if response.artifact.get("warnings"):
                             summary += " " + " ".join(response.artifact["warnings"])

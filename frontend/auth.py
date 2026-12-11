@@ -157,5 +157,32 @@ def account_page(base):
                 st.error(str(exc))
 
     st.divider()
+    render_memory_preferences(base)
+    st.divider()
     st.subheader("BOSS 直聘")
     render_boss_connection(base)
+
+
+def render_memory_preferences(base):
+    st.subheader("跨会话求职偏好")
+    try:
+        saved = api.request(base, "GET", "/api/memory/preferences")
+    except api.APIError as exc:
+        st.error(str(exc))
+        return
+    job_types = {"": "无偏好", "internship": "实习", "fulltime": "全职"}
+    with st.form("memory_preferences"):
+        city = st.text_input("城市", value=saved["city"], max_chars=30)
+        role = st.text_input("岗位方向", value=saved["keyword"], max_chars=80)
+        kind = st.selectbox("求职类型", list(job_types), index=list(job_types).index(saved["job_type"]),
+                            format_func=job_types.get)
+        skills = st.text_input("技术方向", value=saved["skills"], max_chars=160)
+        submitted = st.form_submit_button("保存求职偏好")
+    if submitted:
+        try:
+            api.request(base, "PUT", "/api/memory/preferences", json={
+                "city": city, "job_type": kind, "keyword": role, "skills": skills,
+            })
+            st.success("已保存。清空字段并保存可删除对应偏好。")
+        except api.APIError as exc:
+            st.error(str(exc))

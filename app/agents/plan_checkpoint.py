@@ -2,6 +2,7 @@
 
 from dataclasses import asdict
 import re
+from uuid import uuid4
 
 from app.agents.job_search_agent import job_filters, missing_job_fields
 from app.agents.planner import CARD_NUMBER, REFERENCE, Task, supplied_jd
@@ -68,10 +69,11 @@ def resume_request(checkpoint, body, message):
     return None
 
 
-def save_checkpoint(tasks, result, *, question, jd_text, scope, resume_id, revision, intent_trace, previous_jobs):
+def save_checkpoint(tasks, result, *, question, jd_text, scope, resume_id, revision, intent_trace, previous_jobs, task_id=None):
     if not any(step["status"] == "needs_input" for step in result["plan"]):
         return None
     return {
+        "task_id": task_id or uuid4().hex,
         "tasks": [asdict(task) for task in tasks],
         "question": question,
         "jd_text": jd_text,
