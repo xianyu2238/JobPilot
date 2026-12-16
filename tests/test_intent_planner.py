@@ -7,7 +7,7 @@ import time
 import httpx
 import pytest
 
-from app.agents.intent import EXAMPLES, IntentRouter
+from app.agents.intent import IntentRouter
 from app.core.config import Settings
 from app.core.llm import ModelClient
 from app.schemas.agent import KnowledgeSource
@@ -16,51 +16,100 @@ from test_advice_tools import advice_model
 from test_agent import add_resume
 from test_boss_jobs import sample_jobs
 from test_frontend import authenticated_page
-from test_auth_frontend import page_backend
-from test_persistence import account, persistent_app
+from test_persistence import account
 
 
-def test_regex_short_circuit_and_structured_three_lane_fusion():
-    settings = Settings(_env_file=None, embedding_base_url="http://127.0.0.1:11435/v1")
-    called = []
-    kinds = {text: index for index, phrases in enumerate(EXAMPLES.values()) for text in phrases}
-    answer = "LangChain 的消息裁剪原理是什么"
+def intent_router(reply):
+    settings = Settings(
+        _env_file=None, llm_base_url="https://model.example/v1", llm_api_key="synthetic", llm_model="synthetic",
+        embedding_base_url="http://127.0.0.1:11435/v1",
+    )
+    requests = []
 
-    class LocalVectors:
-        def configured(self):
-            return True
+    def complete(request):
+        assert request.url.path == "/v1/chat/completions"
+        body = json.loads(request.content)
+        requests.append(json.loads(body["messages"][1]["content"]))
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps({"candidates": reply})}}]})
 
-        def embed_documents(self, words, *, deadline):
-            called.append(("embedding", words))
-            vectors = []
-            for word in words:
-                vector = [0.0] * len(EXAMPLES)
-                vector[kinds.get(word, 4)] = 1
-                vectors.append(vector)
-            return vectors
+    llm = ModelClient(settings, transport=httpx.MockTransport(complete))
+    return IntentRouter(llm), requests
 
-    def complete(req):
-        body = json.loads(req.content)
-        question = json.loads(body["messages"][1]["content"])["question"]
-        called.append(("llm", question))
-        data = {"candidates": [
-            {"intent": "knowledge", "phrase": answer},
-            {"intent": "job_search", "phrase": "搜索深圳的招聘"},
-        ]}
-        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(data)}}]})
 
-    settings.llm_base_url = "http://model.example"
-    settings.llm_api_key = type(settings.llm_api_key)("synthetic")
-    settings.llm_model = "synthetic"
-    router = IntentRouter(settings, ModelClient(settings, transport=httpx.MockTransport(complete)), LocalVectors())
-    exact = asyncio.run(router.recognize("帮我修改简历", time.monotonic() + 10))
+def test_rules_short_circuit_and_model_fills_only_unmatched_clauses():
+    rule = "帮我修改简历"
+    query = "LangChain 的消息裁剪原理是什么"
+    router, requests = intent_router([
+        {"intent": "knowledge", "phrase": query},
+        {"intent": "knowledge", "phrase": query},
+        {"intent": "learning_plan", "phrase": rule},
+        {"intent": "job_search", "phrase": "搜索深圳的招聘"},
+    ])
+    exact = asyncio.run(router.recognize(rule, time.monotonic() + 10))
     assert [(item.intent, item.signals) for item in exact] == [("resume_advice", ("正则",))]
-    assert not called
+    assert not requests
 
-    found = asyncio.run(router.recognize(answer, time.monotonic() + 10))
-    assert [(item.intent, item.signals) for item in found] == [("knowledge", ("Pattern", "Embedding", "LLM"))]
-    assert [kind for kind, _ in called].count("embedding") == 2
-    assert ("llm", answer) in called
+    matches = asyncio.run(router.recognize(f"{rule}；{query}", time.monotonic() + 10))
+    assert [(item.intent, item.phrase, item.signals) for item in matches] == [
+        ("resume_advice", rule, ("正则",)), ("knowledge", query, ("LLM",)),
+    ]
+    assert requests == [{"question": f"{rule}；{query}", "unresolved": [query], "last_intent": None}]
+
+
+def test_overlapping_model_intents_require_clarification(client, application):
+    query = "这段经历能怎么处理"
+    router, _ = intent_router([
+        {"intent": "resume_read", "phrase": query},
+        {"intent": "resume_advice", "phrase": "这段经历"},
+    ])
+    application.state.intent_router = router
+    response = client.post("/api/agent/chat", json={"message": query})
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert [item["signals"] for item in result["intent_trace"]] == [["LLM", "待澄清"]] * 2
+    assert "先做哪一项" in result["answer"]
+    assert result["plan"] == result["tool_steps"] == []
+
+
+def test_unknown_model_label_keeps_rule_matches():
+    router, requests = intent_router([{"intent": "other", "phrase": "这份材料"}])
+    matches = asyncio.run(router.recognize("帮我修改简历；这份材料", time.monotonic() + 10))
+    assert [item.intent for item in matches] == ["resume_advice"]
+    assert requests
+
+
+def test_independent_search_and_knowledge_steps_run_concurrently(client, application, monkeypatch):
+    search_started = asyncio.Event()
+    knowledge_finished = asyncio.Event()
+
+    class Boss:
+        async def search(self, query):
+            search_started.set()
+            await asyncio.wait_for(knowledge_finished.wait(), timeout=3)
+            return JobSearchResult(**query.model_dump(), jobs=sample_jobs(1))
+
+    async def retrieve(self, query):
+        await asyncio.wait_for(search_started.wait(), timeout=3)
+        assert "Redis" in query
+        knowledge_finished.set()
+        return "取得面试题。", [{"status": "success"}], [KnowledgeSource(
+            document_id="doc1", chunk_id="chunk1", filename="面试题.pdf",
+            section_path=["Redis"], page_start=1, page_end=1, excerpt="Redis 面试题原文",
+        )]
+
+    application.state.boss_jobs = Boss()
+    monkeypatch.setattr("app.agents.interview_coach_agent.InterviewCoachAgent.retrieve", retrieve)
+    reply = client.post("/api/agent/chat", json={
+        "message": "找上海后端实习，同时从我的题库查 Redis 面试题",
+    })
+    assert reply.status_code == 200, reply.text
+    result = reply.json()
+    assert [(step["intent"], step["depends_on"], step["status"]) for step in result["plan"]] == [
+        ("job_search", [], "completed"), ("knowledge", [], "completed"),
+    ]
+    assert [step["tool"] for step in result["tool_steps"]] == ["search_boss_jobs", "search_knowledge_base"]
+    assert len(result["job_cards"]) == 1
+    assert result["knowledge_sources"][0]["excerpt"] == "Redis 面试题原文"
 
 
 @pytest.mark.parametrize("num_results", [1, 3])
@@ -129,8 +178,9 @@ def test_resume_then_local_knowledge_obeys_the_dependency(client, application, m
         assert not details and not result["knowledge_sources"]
 
 
-def test_chat_shows_planning_and_actual_tool_steps(monkeypatch):
+def test_chat_shows_answer_without_internal_execution_details(monkeypatch):
     import frontend.agent_chat as frontend_chat
+    monkeypatch.setattr("frontend.history.session_list", lambda base, params: [])
 
     def request(*_args, **_kwargs):
         return {
@@ -145,10 +195,9 @@ def test_chat_shows_planning_and_actual_tool_steps(monkeypatch):
     page.button(key="nav_agent").click().run()
     page.chat_input[0].set_value("找上海后端实习").run()
     assert not page.exception
-    assert any(item.label == "工具执行记录" for item in page.expander)
-    assert any(item.value == "**任务计划**" for item in page.markdown)
-    assert any("岗位搜索 · 正则" in item.value for item in page.text)
-    assert any("search_boss_jobs" in item.value for item in page.text)
+    assert any(item.value == "已执行计划。" for item in page.markdown)
+    assert not any(item.label == "工具执行记录" for item in page.expander)
+    assert not any("search_boss_jobs" in item.value for item in page.text)
 
 
 def test_planned_status_is_saved_with_the_conversation(page_backend, persistent_app):

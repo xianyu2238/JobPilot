@@ -59,7 +59,7 @@ class BossJobService:
 
     async def search(self, query: BossSearchInput, *, browser_settings=None, connection_id=None) -> JobSearchResult:
         search_url(query)  # validate before launching a browser
-        key = (connection_id, query.keyword.casefold(), query.city.removesuffix("市"), query.job_type)
+        key = (connection_id, query.keyword.casefold(), query.city.removesuffix("市"), query.job_type, query.limit)
         now = time.monotonic()
         for old_key, (stamp, _) in list(self._cache.items()):
             if now - stamp >= self.settings.boss_cache_seconds:
@@ -96,10 +96,10 @@ class BossJobService:
 
     def result(self, query, jobs, warnings):
         cards = self._filter(jobs, query)
-        if len(cards) < 3:
-            warnings = [*warnings, f"本次取得 {len(cards)} 条符合条件的岗位。"]
+        if len(cards) < query.limit:
+            warnings = [*warnings, f"请求 {query.limit} 条，本次取得 {len(cards)} 条符合条件的岗位。"]
         return JobSearchResult(keyword=query.keyword, city=query.city.removesuffix("市"),
-                               job_type=query.job_type, jobs=cards, warnings=warnings)
+                               job_type=query.job_type, limit=query.limit, jobs=cards, warnings=warnings)
 
     @staticmethod
     def _filter(jobs, query):
@@ -127,7 +127,7 @@ class BossJobService:
             result.append(job)
             seen.add(job.source_url)
             identities.add(identity)
-            if len(result) == 3:
+            if len(result) == query.limit:
                 break
         return result
 
@@ -185,7 +185,7 @@ class BossJobService:
                             return [], ["已读取搜索列表，但没有可核对为指定城市及实习/全职条件的有效岗位。"]
                         raise AppError(502, "BOSS_PAGE_CHANGED", "招聘页面结构发生变化，未能读取有效岗位。")
                     warnings = []
-                    # At most one search page plus three detail pages; never paginate.
+                    # Enrich the selected jobs while the browser still has time.
                     for job in jobs:
                         if remaining_ms() < 3000:
                             warnings.append("详情采集时间不足，部分要求仅来自列表摘要。")

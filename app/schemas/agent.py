@@ -74,7 +74,7 @@ class AgentResponse(Schema):
     trace_url: str | None = None
     tool_steps: list[ToolStep] = Field(default_factory=list)
     context_reset: bool = False
-    job_cards: list[JobCard] = Field(default_factory=list, max_length=3)
+    job_cards: list[JobCard] = Field(default_factory=list)
     advice_results: list[AdviceResult] = Field(default_factory=list, max_length=2)
     knowledge_sources: list[KnowledgeSource] = Field(default_factory=list, max_length=3)
     intent_trace: list[IntentTrace] = Field(default_factory=list)

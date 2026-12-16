@@ -1,6 +1,6 @@
 # Agent 助手：简历读取路径
 
-Main Agent 先用高精度正则识别明确请求，未命中时融合 Pattern、BGE-M3 意图示例和结构化 LLM 输出。包含多个任务时，Planner 根据参数和依赖关系安排顺序，依次委托 Career Agent、Job Search Agent 或 Interview Coach Agent 执行相应步骤。可展开「工具执行记录」查看识别依据、计划和完成状态。Langfuse Trace 中的 `agent.career_agent`、`agent.job_search_agent` 和 `agent.interview_coach_agent` 显示实际执行的专业 Agent。
+Main Agent 先用正则和对话上下文识别明确请求，再让 LLM 补充未命中的子句。后端核对意图标签与原文片段，去掉重复项，遇到同一片段对应多个任务时先询问用户。识别完成后，知识库任务才会启动向量检索。包含多个任务时，Planner 根据任务参数和依赖关系调度专业 Agent。Langfuse Trace 中的 `agent.career_agent`、`agent.job_search_agent` 和 `agent.interview_coach_agent` 显示实际执行的专业 Agent。
 
 组合计划缺少信息时会随对话保存。直接回复缺少的城市、岗位类型或岗位序号即可继续；已完成的步骤复用原结果。从历史记录继续本次对话也能恢复。发送「取消计划」可以结束等待。
 
@@ -29,7 +29,7 @@ Agent 助手使用同一个对话入口。明确的招聘、简历和学习计�
 
 1. 打开 http://127.0.0.1:8501，在工作台上传、整理、保存并确认简历。
 2. 点击侧边栏「Agent 助手」，输入“先读取我的简历，总结项目经历”。
-3. 检查回答下的「工具执行记录」，应出现 `read_resume` 成功记录。
+3. 检查回答是否准确概括已保存的项目经历。
 4. 追问“再读取技能部分，区分掌握与计划学习的技术”。
 5. 新建对话后发送“你好，你能做什么？”，一般无需调用工具。
 

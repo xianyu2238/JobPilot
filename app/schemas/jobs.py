@@ -45,12 +45,11 @@ class BossSearchInput(Schema):
     keyword: str = Field(min_length=1, max_length=80, description="职位关键词，例如 Python 后端工程师，不含城市。")
     city: str = Field(min_length=1, max_length=30, description="用户明确指定的城市，例如上海、北京、杭州，或明确指定全国；不要猜测。")
     job_type: Literal["fulltime", "internship"] = Field(description="用户明确指定全职(fulltime)还是实习(internship)，不明确时先追问。")
+    limit: int = Field(default=3, ge=1, description="用户指定的岗位数量，未指定时为 3",
+                       exclude_if=lambda value: value == 3)
 
 
-class JobSearchResult(Schema):
-    keyword: str
-    city: str
-    job_type: Literal["fulltime", "internship"]
-    jobs: list[JobCard] = Field(default_factory=list, max_length=3)
+class JobSearchResult(BossSearchInput):
+    jobs: list[JobCard] = Field(default_factory=list)
     cached: bool = False
     warnings: list[str] = Field(default_factory=list)

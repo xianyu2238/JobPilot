@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="148" height="36" viewBox="0 0 148 36">
+  <rect width="36" height="36" rx="11" fill="#087654"/>
+  <path d="M8 18 28 8 18 28 16 20Z" fill="white"/>
+  <path d="M16 20 28 8 18 28Z" fill="#9DE6BC"/>
+  <text x="46" y="26" fill="#143F30" font-family="Segoe UI, sans-serif" font-size="24" font-weight="700">JobPilot</text>
+</svg>

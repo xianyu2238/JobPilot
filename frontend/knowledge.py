@@ -13,31 +13,6 @@ PAGE_STATUS = {"ready": "已提取", "needs_review": "含图待复核", "blank":
 JOB_STATUS = {"queued": "排队中", "running": "进行中", "succeeded": "已完成", "failed": "失败"}
 TIME_ZONE = timezone(timedelta(hours=8))
 ENDPOINT = "/api/knowledge/documents"
-STYLE = """
-<style>
-  .st-key-kb_hero [data-testid="stVerticalBlockBorderWrapper"],
-  .st-key-kb_hero[data-testid="stVerticalBlockBorderWrapper"] {
-    border: 0;
-  }
-  .st-key-kb_hero {
-    background: linear-gradient(112deg, #132b38 0%, #174e56 100%);
-    border-radius: 1rem;
-    padding: .7rem 1.1rem;
-  }
-  .st-key-kb_hero h1 { color: #f7fffe; padding: 0; font-size: clamp(1.9rem, 4vw, 2.6rem); }
-  .st-key-kb_hero p { color: #e0f3f2; font-size: .95rem; margin: 0; padding-bottom: .7rem; }
-  .st-key-nav_knowledge button[data-testid="stBaseButton-primary"] {
-    background: #174e56; border-color: #174e56;
-  }
-  .st-key-kb_metrics [data-testid="stMetric"] { min-width: 0; }
-  .st-key-kb_metrics [data-testid="stMetricLabel"] p { font-weight: 600; }
-  .st-key-kb_metrics [data-testid="stMetricValue"] { font-variant-numeric: tabular-nums; }
-  .st-key-kb_document_rows { overflow-x: auto; }
-  .st-key-kb_document_rows [data-testid="stHorizontalBlock"] { min-width: 48rem; }
-  .st-key-kb_catalog h2, .st-key-kb_detail h2 { font-size: 1.3rem; padding-block: 0; }
-  .st-key-kb_detail [data-testid="stHeading"] { overflow-wrap: anywhere; }
-</style>
-"""
 
 
 def local_time(value):
@@ -228,10 +203,9 @@ def render_catalog(base, rows, job_topics, total):
 
 
 def knowledge_page(base):
-    st.html(STYLE)
     with st.container(key="kb_hero"):
         st.title("知识库")
-        st.markdown("查找面试资料，查看入库状态与原文。")
+        st.caption("管理面试资料，按主题检索并查看原文。")
 
     state = st.session_state
     try:
@@ -280,22 +254,25 @@ def knowledge_page(base):
             if rows:
                 render_catalog(base, rows, result["job_topics"], total)
             else:
-                st.info("没有匹配的资料。" if result["counts"]["total"] else "当前账号还没有知识库资料。")
+                st.info("没有匹配的资料。" if result["counts"]["total"] else "还没有资料。展开「导入资料」，添加 PDF 或 Markdown 文件。")
 
-            size_column, _, previous, label, following = st.columns([1.25, 2.2, 1, 1, 1], vertical_alignment="bottom")
-            size_column.selectbox("每页显示", [20, 50], key="kb_page_size", on_change=reset_library_page)
-            if previous.button("上一页" or page <= 1, width="stretch"):
-                state.kb_page = page - 1
-                st.rerun()
-            label.markdown(f"**{page} / {pages}**")
-            if following.button("下一页" or page >= pages, width="stretch"):
-                state.kb_page = page + 1
-                st.rerun()
+            if total > 20:
+                size_column, _, previous, label, following = st.columns([1.25, 2.2, 1, 1, 1], vertical_alignment="bottom")
+                size_column.selectbox("每页显示", [20, 50], key="kb_page_size", on_change=reset_library_page)
+                if previous.button("上一页", disabled=page <= 1, width="stretch"):
+                    state.kb_page = page - 1
+                    st.rerun()
+                label.markdown(f"**{page} / {pages}**")
+                if following.button("下一页", disabled=page >= pages, width="stretch"):
+                    state.kb_page = page + 1
+                    st.rerun()
 
         detail_id = state.get("kb_detail_id")
         if any(row["id"] == detail_id for row in rows):
             render_document(base, detail_id)
     except api.APIError as exc:
         st.error(str(exc))
+        if st.button("重新加载知识库", key="kb_retry"):
+            st.rerun()
         if exc.request_id:
             st.caption("请求编号 " + exc.request_id)

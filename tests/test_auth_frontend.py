@@ -1,30 +1,10 @@
 """Full Streamlit login, real API client authentication and durable backend flows."""
 
 from pathlib import Path
-from types import SimpleNamespace
 
-from fastapi.testclient import TestClient
-import httpx
-import pytest
-from sqlalchemy import select
 from streamlit.testing.v1 import AppTest
 
-from app.models.persistence import User
-from test_persistence import persistent_app, account
-
-
-@pytest.fixture
-def page_backend(monkeypatch, persistent_app):
-    import frontend.api_client as api
-    with TestClient(persistent_app) as backend:
-        def relay(request):
-            response = backend.request(request.method, request.url.path + ("?" + request.url.query.decode() if request.url.query else ""),
-                headers=dict(request.headers), content=request.read())
-            return httpx.Response(response.status_code, headers=response.headers, content=response.content)
-        def client(**kwargs):
-            return httpx.Client(transport=httpx.MockTransport(relay), **kwargs)
-        monkeypatch.setattr(api, "httpx", SimpleNamespace(Client=client, Timeout=httpx.Timeout, RequestError=httpx.RequestError))
-        yield backend
+from test_persistence import account
 
 
 def new_page():
@@ -80,20 +60,62 @@ def test_history_continue_and_new_chat_keeps_saved_messages(page_backend, persis
     key = page.session_state["agent_session_id"]
     page.button(key="agent_new_chat").click().run()
     assert not page.chat_message
-    page.button(key="nav_history").click().run()
-    assert not page.exception
-    assert page.selectbox[0].value == key
-    next(button for button in page.button if button.label == "继续这段对话").click().run()
+    assert page.sidebar.button(key="thread_" + key).label == "日常问候"
+    page.sidebar.button(key="thread_" + key).click().run()
     assert not page.exception
     assert len(page.chat_message) == 2
     assert page.session_state["agent_session_id"] == key
-    page.chat_input[0].set_value("继续聊聊").run()
+    page.chat_input[0].set_value("请问 Python 面试怎么准备？").run()
     assert len(page.chat_message) == 4
-    page.button(key="nav_history").click().run()
+    assert page.sidebar.button(key="thread_" + key).label == "Python 面试怎么准备"
     page.checkbox(key="delete_confirm_" + key).check().run()
     next(button for button in page.button if button.label == "删除对话").click().run()
     assert not page.exception
-    assert any("暂无记录" in item.value for item in page.info)
+    assert not page.chat_message
+    assert any("暂无历史对话" in item.value for item in page.sidebar.caption)
+
+
+def test_chat_switcher_reads_details_only_on_selection_and_restores_jd(page_backend, persistent_app, monkeypatch):
+    from frontend import api_client
+    from test_agent import provider
+
+    account(page_backend)
+    page_backend.headers.pop("Authorization")
+    provider(persistent_app, lambda body: {"content": "收到。"})
+    request = api_client.request
+    opened = []
+
+    def observe(base, method, path, **kwargs):
+        if path.startswith("/api/history/sessions/"):
+            opened.append(path)
+        return request(base, method, path, **kwargs)
+
+    monkeypatch.setattr(api_client, "request", observe)
+    page = new_page()
+    login(page)
+    page.button(key="nav_agent").click().run()
+    page.text_area(key="agent_jd").set_value("Python backend intern").run()
+    page.chat_input[0].set_value("请帮我看看 Python 后端面试怎么准备？我有一个项目，想多练练项目相关的问题。").run()
+    first = page.session_state.agent_session_id
+    page.button(key="agent_new_chat").click().run()
+    assert page.text_area(key="agent_jd").value == ""
+    page.chat_input[0].set_value("前端面试").run()
+    second = page.session_state.agent_session_id
+    assert first != second and not opened
+    page.text_input(key="chat_search").input("Python").run()
+    assert not opened and page.session_state.agent_session_id == second
+    assert all(item.key != "thread_" + second for item in page.sidebar.button)
+    button = page.sidebar.button(key="thread_" + first)
+    assert "Python" in button.label and "多练练" not in button.label
+    button.click().run()
+    assert opened == ["/api/history/sessions/" + first]
+    assert page.text_area(key="agent_jd").value == "Python backend intern"
+    assert len(page.chat_message) == 2
+    page.text_input(key="chat_search").input("").run()
+    page.sidebar.button(key="thread_" + second).click().run()
+    assert page.text_area(key="agent_jd").value == ""
+    assert page.session_state.agent_session_id == second
+    assert not page.exception
 
 
 def test_account_password_change_and_expired_login_clears_user_state(page_backend, persistent_app):
@@ -117,7 +139,7 @@ def test_account_password_change_and_expired_login_clears_user_state(page_backen
     # Revoke on the backend while the page still has a token.
     token = page.session_state["auth_token"]
     page_backend.post("/api/auth/logout", headers={"Authorization": "Bearer " + token})
-    page.button(key="nav_history").click().run()
+    page.button(key="nav_agent").click().run()
     assert not page.exception
     assert "auth_user" not in page.session_state
     assert not page.file_uploader

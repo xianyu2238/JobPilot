@@ -34,7 +34,7 @@ def render_editor(base, resume, show_error):
             for item in state.editor_draft[field]:
                 item["_uid"] = uuid4().hex
     draft = state.editor_draft
-    st.caption("逐条修改内容；新增或删除记录后，点击下方保存。长文本可直接在文本框中编辑。")
+    st.caption("编辑完成后，点击页面底部的「保存修改」。")
     st.subheader("个人信息")
     labels = [("name", "姓名"), ("phone", "电话"), ("email", "邮箱"), ("city", "所在城市")]
     columns = st.columns(2)
@@ -59,7 +59,7 @@ def render_editor(base, resume, show_error):
             st.caption("暂无记录，可点击下方添加。")
         for index, item in enumerate(draft[field]):
             uid = item["_uid"]
-            with st.container(border=True):
+            with st.container(key="card_entry_" + uid, border=True):
                 st.markdown(f"**{label} {index + 1}**")
                 item["title"] = st.text_input(title_label, value=item["title"], max_chars=200,
                     key=f"editor_{field}_title_{signature}_{uid}", on_change=mark_dirty)

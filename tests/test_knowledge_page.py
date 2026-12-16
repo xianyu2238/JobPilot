@@ -3,8 +3,8 @@
 from pathlib import Path
 
 from app.models.knowledge import KnowledgeBase, KnowledgeDocument, KnowledgeIndexJob, KnowledgePage
-from test_auth_frontend import login, new_page, page_backend
-from test_persistence import account, persistent_app
+from test_auth_frontend import login, new_page
+from test_persistence import account
 
 
 def add_document(application, owner_id):

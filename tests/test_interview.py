@@ -14,7 +14,7 @@ from app.models.interview import InterviewAnswer, InterviewEvaluation, Interview
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
 from app.models.persistence import User
 from app.services.interview.retrieval import bm25, reciprocal_rank_fusion, retrieve_questions
-from test_persistence import account, persistent_app  # noqa: F401
+from test_persistence import account
 
 
 class InterviewModel:
@@ -370,6 +370,7 @@ def test_chat_launches_interview_window_and_labels_followups(persistent_app, mon
 
         monkeypatch.setattr(chat, "request", backend)
         monkeypatch.setattr(interview, "request", backend)
+        monkeypatch.setattr("frontend.history.session_list", lambda base, params: backend(base, "GET", "/api/history/sessions", params=params))
         page = authenticated_page()
         page.session_state["resume"] = {"resume_id": resume_id, "revision": 1, "parse_status": "structured"}
         page.button(key="nav_agent").click().run()

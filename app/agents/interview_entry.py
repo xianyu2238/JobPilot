@@ -2,7 +2,8 @@
 
 import re
 
-from app.agents.planner import CARD_NUMBER, REFERENCE, supplied_jd
+from app.agents.job_search_agent import number_value
+from app.agents.planner import REFERENCE, supplied_jd
 from app.schemas.interview import InterviewOffer
 
 REQUEST = re.compile(
@@ -19,7 +20,7 @@ def interview_offer(body, previous_jobs):
     role = match["role"].strip(" ，,的") if match else ""
     jd = body.jd_text or supplied_jd(body.message)
     if reference := REFERENCE.search(body.message):
-        index = CARD_NUMBER.get(reference[1]) or int(reference[1])
+        index = number_value(reference[1])
         if 1 <= index <= len(previous_jobs):
             card = previous_jobs[index - 1]
             role = card["title"]

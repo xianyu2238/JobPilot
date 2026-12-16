@@ -37,6 +37,7 @@ class Settings(BaseSettings):
     langfuse_project_id: str = ""
     langfuse_public_key: SecretStr = Field(default=SecretStr(""), repr=False)
     langfuse_secret_key: SecretStr = Field(default=SecretStr(""), repr=False)
+    langfuse_capture_llm_content: bool = False
     langfuse_capture_failed_output: bool = False
 
     embedding_base_url: str = ""
@@ -65,6 +66,7 @@ class Settings(BaseSettings):
     parse_budget_seconds: float = Field(default=300, ge=1, le=600)
     agent_timeout_seconds: float = Field(default=120, ge=1, le=300)
     agent_max_tool_calls: int = Field(default=4, ge=1, le=10)
+    boss_connection_ttl_seconds: int = Field(default=86400, ge=1)
     boss_timeout_seconds: float = Field(default=30, ge=5, le=90)
     boss_cache_seconds: int = Field(default=300, ge=0, le=3600)
     boss_browser_channel: str = "msedge"

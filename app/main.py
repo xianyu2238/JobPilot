@@ -80,7 +80,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     application.state.store = MemoryRepository(settings.store_capacity, settings.store_ttl_seconds)
     application.state.model = ModelClient(settings)
     application.state.agent_model = AgentModel(settings)
-    application.state.intent_router = IntentRouter(settings, ModelClient(settings) if settings.environment != "test" else None)
+    application.state.intent_router = IntentRouter(application.state.model if settings.environment != "test" else None)
     application.state.agent_sessions = AgentMemory(settings.store_capacity, settings.store_ttl_seconds)
     application.state.boss_jobs = BossJobService(settings)
     application.state.boss_connections = BossConnections(settings)

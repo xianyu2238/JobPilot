@@ -1,8 +1,10 @@
+import asyncio
 import json
+import time
 
 from fastapi.testclient import TestClient
 import httpx
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
@@ -10,8 +12,9 @@ from opentelemetry.trace import StatusCode
 from pydantic import SecretStr
 import pytest
 
+from app.core.agent_model import AgentModel
 from app.core.llm import ModelClient
-from app.core.telemetry import BOSS_SEARCH_SKIPPED
+from app.core.telemetry import BOSS_SEARCH_SKIPPED, llm_content_json, observe, trace_request
 from app.main import create_app
 from app.schemas.agent import KnowledgeSource
 from app.schemas.jobs import JobSearchResult
@@ -19,10 +22,62 @@ from app.services.boss_drission import parse_job_response
 from app.services.boss_service import BossJobService
 from test_agent import add_resume
 from test_boss_jobs import sample_jobs
-from test_persistence import account, persistent_app
+from test_persistence import account
 
 
 PREFIX = "langfuse.observation.metadata."
+
+
+def test_llm_content_hides_credentials_without_changing_message_structure(settings):
+    messages = [{"role": "user", "content": "中文 Bearer sample-token fake-test-key sk-example1234"}]
+    result = json.loads(llm_content_json(messages, settings))
+    assert result == [{"role": "user", "content": "中文 [redacted] [redacted] [redacted]"}]
+
+
+@pytest.mark.parametrize("environment", ["development", "production"])
+def test_chat_generation_records_final_payload_and_native_fields(settings, environment):
+    settings = settings.model_copy(update={
+        "environment": environment, "langfuse_base_url": "http://localhost:3000",
+        "langfuse_capture_llm_content": True,
+    })
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    requests = []
+    choice = {"finish_reason": "tool_calls", "message": {
+        "role": "assistant", "content": None, "tool_calls": [
+            {"id": "call-1", "type": "function", "function": {"name": "read_resume", "arguments": "{}"}},
+        ],
+    }}
+
+    def complete(request):
+        requests.append(json.loads(request.content))
+        return httpx.Response(200, json={
+            "choices": [choice], "usage": {"prompt_tokens": 32, "completion_tokens": False, "total_tokens": -1},
+        })
+
+    model = AgentModel(settings, transport=httpx.MockTransport(complete))
+    messages = [SystemMessage(content="系统"), HumanMessage(content="测试")]
+    tools = [{"type": "function", "function": {"name": "read_resume"}}]
+    with trace_request(provider.get_tracer("test"), settings, "agent.chat", "test"):
+        with observe("agent.model"):
+            asyncio.run(model.chat(messages, tools, time.monotonic() + 5, require_tool=True))
+    spans = exporter.get_finished_spans()
+    generations = [span for span in spans if span.attributes.get("langfuse.observation.type") == "generation"]
+    assert len(generations) == len(requests) == 1
+    span = generations[0]
+    assert span.parent.span_id == next(item.context.span_id for item in spans if item.name == "agent.model")
+    assert span.end_time > span.start_time
+    assert span.attributes["langfuse.observation.model.name"] == requests[0]["model"]
+    assert json.loads(span.attributes["langfuse.observation.usage_details"]) == {"input": 32}
+    assert json.loads(span.attributes["langfuse.observation.model.parameters"])["tool_choice"] == "required"
+    assert PREFIX + "http_status" not in span.attributes
+    if environment == "development":
+        assert json.loads(span.attributes["langfuse.observation.input"]) == requests[0]["messages"]
+        assert json.loads(span.attributes["langfuse.observation.output"]) == choice["message"]
+    else:
+        assert "langfuse.observation.input" not in span.attributes
+        assert "langfuse.observation.output" not in span.attributes
 
 
 @pytest.mark.parametrize("body,reason,details", [
@@ -198,9 +253,14 @@ def test_trace_records_model_retry_and_skipped_reference(settings, monkeypatch):
     assert attempts[1].attributes[PREFIX + "result_status"] == "success"
     for span, phase in zip(attempts, ("json_parse", "validated"), strict=True):
         assert span.attributes[PREFIX + "validation_stage"] == phase
-        assert span.attributes[PREFIX + "total_tokens"] == 44
+        assert json.loads(span.attributes["langfuse.observation.usage_details"]) == {"input": 32, "output": 12, "total": 44}
+        assert span.attributes["langfuse.observation.model.name"] == settings.llm_model
         assert span.attributes[PREFIX + "prompt_version"]
-        assert span.attributes[PREFIX + "output_chars"] > 0
+        assert "langfuse.observation.input" not in span.attributes
+        assert "langfuse.observation.output" not in span.attributes
+    assert attempts[0].status.status_code == StatusCode.ERROR
+    assert attempts[0].attributes["langfuse.observation.level"] == "ERROR"
+    assert "json_parse" in attempts[0].attributes["langfuse.observation.status_message"]
     detailed_error = next(span for span in spans if span.name == "error_trace"
                           and span.attributes.get(PREFIX + "error_code") == "UNSUPPORTED_JD_QUOTE")
     assert detailed_error.parent.span_id == attempts[1].parent.span_id

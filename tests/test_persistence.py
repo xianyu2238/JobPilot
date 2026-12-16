@@ -3,7 +3,6 @@
 import os
 from pathlib import Path
 from datetime import datetime, timedelta, timezone
-from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
@@ -12,52 +11,17 @@ import httpx
 import pytest
 from sqlalchemy import Float, func, inspect, literal, select, update
 from sqlalchemy.exc import DataError, IntegrityError
-from sqlalchemy.schema import CreateSchema, DropSchema
 
-from app.core.config import Settings
-from app.core.database import build_engine, database_url
 from app.core.errors import AppError
-from app.core.llm import ModelClient
 from app.main import create_app
 from app.models.base import utc_now
 from app.models.knowledge import (
     KnowledgeBase, KnowledgeChunk, KnowledgeDocument, KnowledgeIndexJob, KnowledgePage,
 )
 from app.models.vector import Vector
-from app.models.persistence import Analysis, AuthSession, ChatMessage, ChatSession, Resume, User
+from app.models.persistence import Analysis, AuthSession, ChatSession, Resume, User
 from app.repositories.sql_history import AgentSessions
-from conftest import FakeOCR, JD, fake_completion, pdf_bytes
-
-
-@pytest.fixture
-def persistent_app(tmp_path):
-    raw = os.environ.get("JOBPILOT_TEST_DATABASE_URL")
-    admin, schema = None, None
-    if raw:
-        admin_settings = Settings(_env_file=None, environment="test", database_url=raw)
-        admin = build_engine(admin_settings)
-        schema = "jobpilot_test_" + uuid4().hex
-        with admin.begin() as connection:
-            connection.execute(CreateSchema(schema))
-        raw = database_url(admin_settings).update_query_dict({"options": "-csearch_path=" + schema}).render_as_string(hide_password=False)
-    else:
-        raw = f"sqlite:///{tmp_path / 'app.db'}"
-    settings = Settings(_env_file=None, environment="test", database_url=raw, data_directory=str(tmp_path / "files"),
-        llm_base_url="https://model.example/v1", llm_api_key="test", llm_model="synthetic",
-        boss_profile_path=str(tmp_path / "boss"), boss_storage_state_path=str(tmp_path / "boss.json"))
-    application = create_app(settings)
-    with application.state.database.engine.begin() as connection:
-        config = Config("alembic.ini")
-        config.attributes["connection"] = connection
-        command.upgrade(config, "head")
-    application.state.model = ModelClient(settings, transport=httpx.MockTransport(fake_completion))
-    application.state.ocr = FakeOCR()
-    yield application
-    application.state.database.dispose()
-    if admin:
-        with admin.begin() as connection:
-            connection.execute(DropSchema(schema, cascade=True))
-        admin.dispose()
+from conftest import JD, pdf_bytes
 
 
 def account(client, number=1):
@@ -77,7 +41,8 @@ def upload(client, revision=None):
     return response.json()
 
 
-def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persistent_app, monkeypatch):
+@pytest.mark.parametrize("expired", [False, True])
+def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persistent_app, monkeypatch, expired):
     from contextlib import contextmanager
     import time
     from types import SimpleNamespace
@@ -98,7 +63,7 @@ def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persist
 
     @contextmanager
     def open_browser(settings):
-        profile_path(settings).mkdir(parents=True)
+        profile_path(settings).mkdir(parents=True, exist_ok=True)
         yield page
 
     monkeypatch.setattr(boss_connection, "open_page", open_browser)
@@ -106,10 +71,22 @@ def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persist
     connection = "/api/jobs/boss/connection"
     with TestClient(persistent_app) as first, TestClient(persistent_app) as second:
         assert first.get(connection).status_code == 401
-        account(first)
+        owner = account(first)["user"]["id"]
         account(second, 2)
+        if expired:
+            settings = persistent_app.state.boss_connections.browser_settings(owner)
+            marker = profile_path(settings) / boss_drission.CONNECTION_MARKER
+            marker.parent.mkdir(parents=True)
+            marker.write_text("old", encoding="utf8")
+            past = time.time() - settings.boss_connection_ttl_seconds - 5
+            os.utime(marker, (past, past))
+            assert not first.get(connection).json()["connected"]
         chat = first.post("/api/agent/chat", json={"message": "查上海 Python 后端全职岗位"}).json()
-        assert chat["tool_steps"][0]["code"] == "BOSS_CONNECT_REQUIRED"
+        if expired:
+            assert "已过期" in chat["answer"] and "重新连接" in chat["answer"]
+            assert chat["tool_steps"][0]["code"] == "BOSS_LOGIN_REQUIRED"
+        else:
+            assert chat["tool_steps"][0]["code"] == "BOSS_CONNECT_REQUIRED"
         assert chat["tool_steps"][0]["boss_query"] == query
         assert not targets
 
@@ -120,6 +97,7 @@ def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persist
                 break
             time.sleep(0.02)
         assert first.get(connection).json()["state"] == "connected"
+        assert first.get(connection).json()["expires_at"] > time.time()
         assert not second.get(connection).json()["connected"]
         assert second.post("/api/jobs/boss/search", json=query).json()["code"] == "BOSS_CONNECT_REQUIRED"
 
@@ -230,7 +208,7 @@ def test_one_resume_failure_preservation_files_and_restart(persistent_app):
 
 def test_manual_profile_and_analysis_history_isolation(persistent_app):
     with TestClient(persistent_app) as client:
-        one = account(client)
+        account(client)
         manual = client.post("/api/resumes/manual", json={"personal_info": {"name": "Manual candidate"}})
         assert manual.status_code == 201, manual.text
         resume = manual.json()

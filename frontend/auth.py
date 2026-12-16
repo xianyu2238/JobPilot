@@ -17,9 +17,8 @@ def logout_state(message):
 
 
 def login_page(base):
-    _, center, _ = st.columns([1, 2, 1])
-    with center:
-        st.title("🧭 JobPilot")
+    with st.container(key="login_panel"):
+        st.title("JobPilot", anchor=False)
         st.caption("保存你的经历，规划求职下一步。")
         if st.session_state.get("auth_flash"):
             st.info(st.session_state.pop("auth_flash"))
@@ -48,7 +47,7 @@ def login_page(base):
                 email = st.text_input("邮箱", key="register_email", max_chars=254)
                 password = st.text_input("密码（8–128个字符）", type="password", key="register_password", max_chars=128)
                 confirmation = st.text_input("确认密码", type="password", key="register_confirm", max_chars=128)
-                submitted = st.form_submit_button("注册", width="stretch")
+                submitted = st.form_submit_button("注册", type="primary", width="stretch")
             if submitted:
                 if password != confirmation:
                     st.error("两次输入的密码不一致。")
@@ -130,18 +129,19 @@ def account_page(base):
 
     st.title("账户设置")
     st.caption("登录账户与简历中的姓名、联系方式分别保存。")
-    st.text("登录邮箱：" + st.session_state.auth_user["email"])
     with st.form("profile_form"):
+        st.subheader("账户信息", anchor=False)
+        st.caption("登录邮箱 · " + st.session_state.auth_user["email"])
         name = st.text_input("昵称", value=st.session_state.auth_user["display_name"], max_chars=100)
-        submitted = st.form_submit_button("保存昵称")
+        submitted = st.form_submit_button("保存昵称", type="primary")
     if submitted:
         try:
             st.session_state.auth_user = api.request(base, "PATCH", "/api/auth/me", json={"display_name": name})
             st.success("昵称已更新。")
         except api.APIError as exc:
             st.error(str(exc))
-    st.divider()
     with st.form("password_form"):
+        st.subheader("修改密码", anchor=False)
         old = st.text_input("原密码", type="password", max_chars=128)
         new = st.text_input("新密码（8–128个字符）", type="password", max_chars=128)
         confirmation = st.text_input("确认新密码", type="password", max_chars=128)
@@ -156,15 +156,13 @@ def account_page(base):
             except api.APIError as exc:
                 st.error(str(exc))
 
-    st.divider()
     render_memory_preferences(base)
-    st.divider()
-    st.subheader("BOSS 直聘")
-    render_boss_connection(base)
+    with st.container(key="card_boss", border=True):
+        st.subheader("BOSS 直聘", anchor=False)
+        render_boss_connection(base)
 
 
 def render_memory_preferences(base):
-    st.subheader("跨会话求职偏好")
     try:
         saved = api.request(base, "GET", "/api/memory/preferences")
     except api.APIError as exc:
@@ -172,6 +170,7 @@ def render_memory_preferences(base):
         return
     job_types = {"": "无偏好", "internship": "实习", "fulltime": "全职"}
     with st.form("memory_preferences"):
+        st.subheader("跨会话求职偏好", anchor=False)
         city = st.text_input("城市", value=saved["city"], max_chars=30)
         role = st.text_input("岗位方向", value=saved["keyword"], max_chars=80)
         kind = st.selectbox("求职类型", list(job_types), index=list(job_types).index(saved["job_type"]),

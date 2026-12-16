@@ -6,13 +6,14 @@ from time import monotonic
 import pytest
 from sqlalchemy import update
 
+from app.agents.intent import IntentRouter
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
 from app.schemas.agent import KnowledgeScope, KnowledgeSource
 from app.services.knowledge_search import search_knowledge
 from test_agent import provider
-from test_auth_frontend import login, new_page, page_backend
+from test_auth_frontend import login, new_page
 from test_knowledge_page import add_document
-from test_persistence import account, persistent_app
+from test_persistence import account
 
 
 def sample_source(document_id):
@@ -20,6 +21,16 @@ def sample_source(document_id):
         document_id=document_id, chunk_id="source_chunk", filename="RAG 面试题.pdf",
         section_path=["滑动窗口"], page_start=1, page_end=1, excerpt="Local evidence can be opened.",
     )
+
+
+def classify_knowledge(app, question):
+    class Classifier:
+        def extract(self, schema, instructions, payload, **_options):
+            text = json.loads(payload)["question"]
+            candidates = [{"intent": "knowledge", "phrase": text}] if text == question else []
+            return schema.model_validate({"candidates": candidates})
+
+    app.state.intent_router = IntentRouter(Classifier())
 
 
 def test_knowledge_turns_keep_citations_and_stay_out_of_online_context(page_backend, persistent_app, monkeypatch):
@@ -84,21 +95,25 @@ def test_agent_ui_selects_scope_and_opens_original_page(page_backend, persistent
         return "matched", [sample_source(document_id)]
 
     monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", local_search)
+    question = "滑动窗口是什么"
+    classify_knowledge(persistent_app, question)
     page = new_page()
     login(page)
     page.button(key="nav_agent").click().run()
     assert not page.radio
     page.toggle(key="agent_filter_knowledge").set_value(True).run()
     page.selectbox(key="agent_knowledge_topic").select("RAG").run()
-    page.chat_input[0].set_value("滑动窗口是什么").run()
+    page.chat_input[0].set_value(question).run()
     assert not page.exception
     assert any("RAG 面试题.pdf" in item.label and "第 1 页" in item.label for item in page.expander)
     next(button for button in page.button if button.label == "查看原文第 1 页").click().run()
     assert not page.exception
     assert any(item.value == "A synthetic question." for item in page.text)
-    page.button(key="nav_history").click().run()
+    session = page.session_state.agent_session_id
+    page.button(key="agent_new_chat").click().run()
+    assert not page.chat_message and not page.toggle(key="agent_filter_knowledge").value
+    page.button(key="thread_" + session).click().run()
     assert any("RAG 面试题.pdf" in item.label for item in page.expander)
-    next(button for button in page.button if button.label == "继续这段对话").click().run()
     assert not page.exception
     assert page.toggle(key="agent_filter_knowledge").value
     assert page.selectbox(key="agent_knowledge_topic").value == "RAG"
@@ -160,7 +175,7 @@ def test_pgvector_filters_owner_and_topic_and_deduplicates_parent(page_backend, 
     assert search_knowledge(database, settings, owner, "unrelated", KnowledgeScope(), deadline) == ("no_match", [])
 
 
-def test_auto_route_uses_local_evidence_and_keeps_career_tools_separate(page_backend, persistent_app, monkeypatch):
+def test_classified_knowledge_uses_local_evidence(page_backend, persistent_app, monkeypatch):
     owner = account(page_backend)
     document_id = add_document(persistent_app, owner["user"]["id"])
     attempted, online = [], []
@@ -177,6 +192,8 @@ def test_auto_route_uses_local_evidence_and_keeps_career_tools_separate(page_bac
 
     monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", local)
     provider(persistent_app, ordinary)
+    question = "滑动窗口记忆怎么只保留最近一轮对话？"
+    classify_knowledge(persistent_app, question)
     endpoint = "/api/agent/chat"
 
     def ask(message, **extra):
@@ -184,7 +201,6 @@ def test_auto_route_uses_local_evidence_and_keeps_career_tools_separate(page_bac
         assert result.status_code == 200, result.text
         return result.json()
 
-    question = "滑动窗口记忆怎么只保留最近一轮对话？"
     first = ask(question, knowledge_topic="RAG")
     assert first["knowledge_sources"] and attempted[-1] == (question, "RAG", True)
     assert not online
@@ -201,7 +217,7 @@ def test_auto_route_uses_local_evidence_and_keeps_career_tools_separate(page_bac
     assert len(attempted) == count
 
     fallback = ask("巴黎铁塔是谁设计的？", session_id=first["session_id"])
-    assert attempted[-1][2] is True and fallback["answer"] == "普通求职回复"
+    assert len(attempted) == count and fallback["answer"] == "普通求职回复"
     assert question not in json.dumps(online[-1]["messages"], ensure_ascii=False)
 
     explicit = ask("只根据我上传的pdf，解释巴黎铁塔的设计")

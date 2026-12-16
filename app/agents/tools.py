@@ -61,10 +61,10 @@ def make_read_resume(store, resume_id, revision):
 
 def make_search_boss_jobs(service):
     @tool(args_schema=BossSearchInput, response_format="content_and_artifact")
-    async def search_boss_jobs(keyword: str, city: str, job_type: str):
-        """搜索 BOSS直聘的真实职位，一次最多返回3条公司、薪资、地点、学历经验及要求。城市和全职/实习必须由用户指定；不需要用户简历。"""
+    async def search_boss_jobs(keyword: str, city: str, job_type: str, limit: int = 3):
+        """搜索 BOSS直聘的真实职位，按用户指定数量（默认3条）返回公司、薪资、地点、学历经验及要求。城市和全职/实习必须由用户指定；不需要用户简历。"""
         try:
-            result = await service.search(BossSearchInput(keyword=keyword, city=city, job_type=job_type))
+            result = await service.search(BossSearchInput(keyword=keyword, city=city, job_type=job_type, limit=limit))
             artifact = result.model_dump(mode="json")
             content = {"ok": True, **artifact}
             return json.dumps(content, ensure_ascii=False), artifact

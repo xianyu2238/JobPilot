@@ -1,7 +1,9 @@
 """JobOS-style browser response collection using explicit synthetic packets."""
 
 from contextlib import contextmanager
+import asyncio
 import json
+import os
 import time
 from types import SimpleNamespace
 
@@ -9,7 +11,8 @@ import pytest
 
 from app.core.errors import AppError
 from app.schemas.jobs import BossSearchInput
-from app.services.boss_drission import collect_jobs, parse_job_response, wait_job_packet
+from app.services.boss_connection import BossConnections, Login
+from app.services.boss_drission import CONNECTION_MARKER, collect_jobs, parse_job_response, profile_path, wait_job_packet
 from app.services.boss_service import BossJobService
 
 
@@ -84,7 +87,22 @@ def test_collector_listens_before_one_navigation_and_stops(monkeypatch, settings
     assert len([action for action in actions if action.startswith("https://")]) == 1
 
 
-def test_api_response_collector_still_obeys_three_job_limit(client, application):
+def test_more_results_stop_at_requested_count_after_deduplication():
+    from app.services.boss_drission import collect_more
+
+    first, second = response_body(2), response_body(5)
+    first["zpData"]["hasMore"] = second["zpData"]["hasMore"] = True
+    packet = SimpleNamespace(url="https://www.zhipin.com/wapi/zpgeek/search/joblist.json",
+                             response=SimpleNamespace(body=second))
+    scrolls = []
+    page = SimpleNamespace(scroll=SimpleNamespace(to_bottom=lambda: scrolls.append(True)),
+                           listen=SimpleNamespace(wait=lambda **_: packet))
+    query = BossSearchInput(keyword="Python", city="上海", job_type="fulltime", limit=5)
+    jobs = collect_more(page, query, parse_job_response(first), first, time.monotonic() + 10)
+    assert len(scrolls) == 1 and len(jobs) == 5
+
+
+def test_api_response_collector_defaults_to_three_jobs(client, application):
     application.state.boss_jobs = BossJobService(application.state.settings,
         collector=lambda *_: (parse_job_response(response_body(6, internship=True)), []))
     response = client.post("/api/jobs/boss/search", json={"keyword": "Python 后端", "city": "上海", "job_type": "internship"})
@@ -100,3 +118,68 @@ def test_backend_software_search_does_not_mix_in_chip_backend(settings):
     assert len(BossJobService._filter(jobs, query)) == 2
     chip_query = BossSearchInput(keyword="数字后端工程师", city="上海", job_type="fulltime")
     assert jobs[0] in BossJobService._filter(jobs, chip_query)
+
+
+def test_connection_expires_before_cached_search_and_survives_restart(settings):
+    settings.boss_connection_ttl_seconds = 60
+    manager = BossConnections(settings)
+    owner = "one"
+    query = BossSearchInput(keyword="Python", city="上海", job_type="fulltime")
+    login = Login(query, state="connected", finished_at=time.monotonic(), jobs=parse_job_response(response_body()))
+    manager._logins[owner] = login
+    marker = profile_path(manager.browser_settings(owner)) / CONNECTION_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text(login.id, encoding="utf8")
+    service = BossJobService(settings)
+    expires = marker.stat().st_mtime + 60
+    assert manager.status(owner)["expires_at"] == expires
+    assert len(asyncio.run(manager.search(service, owner, query)).jobs) == 3
+    assert manager.status(owner)["expires_at"] == expires
+    past = time.time() - 61
+    os.utime(marker, (past, past))
+    for instance in (manager, BossConnections(settings)):
+        status = instance.status(owner)
+        assert not status["connected"] and status["code"] == "BOSS_LOGIN_REQUIRED"
+        with pytest.raises(AppError, match="BOSS_LOGIN_REQUIRED") as error:
+            asyncio.run(instance.search(service, owner, query))
+        assert "已过期" in error.value.message and "重新连接" in error.value.message
+    marker.write_text("fresh", encoding="utf8")
+    assert manager.status(owner)["connected"] and not manager.status(owner)["code"]
+
+
+@pytest.mark.parametrize("body,html,expected", [
+    (response_body(0), "<header><a>登录/注册</a></header>", "BOSS_LOGIN_REQUIRED"),
+    (response_body(0), "", "BOSS_LOGIN_REQUIRED"),
+    ({"code": 0, "zpData": {}}, "<header><a>登录</a></header>", "BOSS_LOGIN_REQUIRED"),
+    (response_body(0), "<header><a>退出登录</a></header>", None),
+    (response_body(0), '<div class="job-empty">暂无职位</div>', None),
+    (response_body(), "<header><a>退出登录</a></header>", None),
+    ("invalid", "<header><a>退出登录</a></header>", "BOSS_RESPONSE_INVALID"),
+])
+def test_connected_browser_checks_login_before_filtering(settings, monkeypatch, body, html, expected):
+    from app.services import boss_drission
+
+    manager = BossConnections(settings)
+    marker = profile_path(manager.browser_settings("one")) / CONNECTION_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text("known", encoding="utf8")
+    query = BossSearchInput(keyword="Java", city="上海", job_type="fulltime")
+    packet = SimpleNamespace(url="https://www.zhipin.com/wapi/zpgeek/search/joblist.json",
+                             response=SimpleNamespace(body=body))
+
+    @contextmanager
+    def browser(_settings, _connection):
+        listener = SimpleNamespace(start=lambda _: None, wait=lambda **_: packet, stop=lambda: None)
+        yield SimpleNamespace(listen=listener, get=lambda *a, **k: True,
+                              url="https://www.zhipin.com/web/geek/jobs", html=html)
+
+    monkeypatch.setattr(boss_drission, "open_page", browser)
+    search = manager.search(BossJobService(settings), "one", query)
+    if expected:
+        with pytest.raises(AppError, match=expected) as error:
+            asyncio.run(search)
+        if expected == "BOSS_LOGIN_REQUIRED":
+            assert "过期" in error.value.message and "重新连接" in error.value.message
+    else:
+        assert not asyncio.run(search).jobs
+    assert manager.status("one")["connected"] == (expected != "BOSS_LOGIN_REQUIRED")

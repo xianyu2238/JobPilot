@@ -1,5 +1,8 @@
 """BOSS connection controls shared by the assistant and account settings."""
 
+from datetime import datetime
+from zoneinfo import ZoneInfo
+
 import streamlit as st
 
 from frontend.api_client import APIError, request
@@ -28,16 +31,29 @@ def render_boss_connection(base, *, session_id=None, query=None, error_code=None
     state = st.session_state
 
     def resume():
-        with st.spinner("正在继续刚才的岗位查询…"):
+        with st.spinner("正在继续岗位查询和后续任务…"):
             result = request(base, "POST", f"/api/agent/sessions/{session_id}/boss/resume", json=query)
         state.agent_messages.append({
             "role": "assistant", "content": result["answer"], "tool_steps": result["tool_steps"],
             "job_cards": result.get("job_cards", []),
+            "plan": result.get("plan", []),
+            "intent_trace": result.get("intent_trace", []),
+            "advice_results": result.get("advice_results", []),
+            "knowledge_sources": result.get("knowledge_sources", []),
             "trace_id": result.get("trace_id"), "trace_url": result.get("trace_url"),
             "boss_continuation": query,
             "pending_clarification": result.get("pending_clarification"),
         })
         st.rerun()
+
+    def continue_query(status):
+        try:
+            resume()
+        except APIError as exc:
+            st.warning(str(exc))
+            render_trace_link(exc.trace_id, exc.trace_url)
+            if exc.code in {"BOSS_CONNECT_REQUIRED", "BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED"}:
+                status.update(connected=False, code=exc.code)
 
     def controls():
         try:
@@ -70,13 +86,7 @@ def render_boss_connection(base, *, session_id=None, query=None, error_code=None
                 operation.get("session_id") == session_id and operation.get("query") == query
             ):
                 state.pop("boss_operation", None)
-                try:
-                    resume()
-                except APIError as exc:
-                    st.warning(str(exc))
-                    render_trace_link(exc.trace_id, exc.trace_url)
-                    if exc.code in {"BOSS_CONNECT_REQUIRED", "BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED"}:
-                        status["connected"] = False
+                continue_query(status)
             elif operation_matches and (status["state"] != "connected" or not operation.get("session_id")):
                 state.pop("boss_operation", None)
 
@@ -85,18 +95,26 @@ def render_boss_connection(base, *, session_id=None, query=None, error_code=None
             elif status["state"] == "cancelled":
                 st.caption("已取消 BOSS 连接。")
 
+            if session_id and status["connected"] and st.button("继续查询岗位", key="boss_resume", type="primary"):
+                continue_query(status)
             connected = status["connected"]
+            expired = not connected and "BOSS_LOGIN_REQUIRED" in {status.get("code"), error_code}
             if session_id:
-                if error_code == "BOSS_VERIFICATION_REQUIRED":
+                if expired and error_code != "BOSS_LOGIN_REQUIRED" and status.get("message"):
+                    st.warning(status["message"])
+                elif error_code == "BOSS_VERIFICATION_REQUIRED" and not connected:
                     st.caption("请在专用浏览器中完成 BOSS 安全验证。")
-                if connected and st.button("继续查询岗位", key="boss_resume", type="primary"):
-                    resume()
             elif connected:
                 st.success("已连接 BOSS 直聘")
+                if status.get("expires_at"):
+                    expiry = datetime.fromtimestamp(status["expires_at"], ZoneInfo("Asia/Shanghai"))
+                    st.caption(f"连接有效期至 {expiry:%Y-%m-%d %H:%M}（北京时间）")
+            elif expired:
+                st.warning(status["message"] or "BOSS 直聘登录已过期，请重新连接。")
             else:
                 st.caption("尚未连接。连接后可以查询职位和薪资。")
 
-            label = "重新连接 BOSS 直聘" if connected else "连接 BOSS 直聘"
+            label = "重新连接 BOSS 直聘" if connected or expired else "连接 BOSS 直聘"
             if st.button(label, key="boss_connect", type="secondary" if connected else "primary"):
                 started = request(base, "POST", PATH, json=query or DEFAULT_QUERY)
                 state.boss_operation = {"id": started["operation_id"], "session_id": session_id, "query": query}

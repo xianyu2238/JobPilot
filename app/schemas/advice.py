@@ -10,7 +10,7 @@ from app.schemas.jobs import canonical_job_url
 
 class AdviceInput(Schema):
     jd_text: str = Field(default="", max_length=15000, description="用户实际粘贴的JD原文，不得编造；与其他目标参数三选一。")
-    job_index: int | None = Field(default=None, ge=1, le=3, description="最近搜索结果的岗位序号，1到3；与其他目标参数三选一。")
+    job_index: int | None = Field(default=None, ge=1, description="最近搜索结果的岗位序号，从1开始；与其他目标参数三选一。")
     target_role: str = Field(default="", max_length=200, description="仅有岗位名称时填写，生成该方向通用建议，不冒充企业JD；与其他目标参数三选一。")
 
 

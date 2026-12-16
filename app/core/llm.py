@@ -12,10 +12,22 @@ from pydantic import BaseModel, ValidationError
 
 from app.core.config import Settings
 from app.core.errors import AppError
-from app.core.telemetry import failed_output_preview, llm_response_fields, model_failure, observe, prompt_version, set_fields
+from app.core.telemetry import (
+    failed_output_preview, llm_content_enabled, llm_request_fields, llm_response_fields, model_failure,
+    observe, prompt_version, set_fields,
+)
 
 T = TypeVar("T", bound=BaseModel)
 logger = logging.getLogger("jobpilot.llm")
+
+
+def first_completion_choice(response: httpx.Response, span, *, content_settings: Settings | None) -> dict:
+    document = response.json()
+    choice = document["choices"][0]
+    if not isinstance(choice, dict):
+        raise TypeError("Invalid model choice")
+    llm_response_fields(span, document, choice, content_settings=content_settings)
+    return choice
 
 
 class ModelClient:
@@ -47,6 +59,7 @@ class ModelClient:
             ]
         messages = [{"role": "system", "content": system}, {"role": "user", "content": content}]
         version = prompt_version(system)
+        content_settings = settings if llm_content_enabled(settings) and not sensitive and not images else None
         for attempt in range(2):
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -58,10 +71,9 @@ class ModelClient:
                 body["enable_thinking"] = settings.llm_enable_thinking
             if settings.llm_json_mode:
                 body["response_format"] = {"type": "json_object"}
-            with observe("llm_calls", "generation", model=model, prompt_version=version,
-                         schema=schema.__name__, attempt=attempt + 1, input_chars=len(payload),
-                         request_messages=len(messages), image_count=len(images or ()),
-                         response_format="json_object" if settings.llm_json_mode else "text") as span:
+            with observe("llm_calls", "generation", prompt_version=version, schema=schema.__name__,
+                         attempt=attempt + 1, image_count=len(images) if images else None) as span:
+                llm_request_fields(span, body, content_settings=content_settings)
                 phase, raw = "transport", None
                 try:
                     started = time.monotonic()
@@ -74,10 +86,10 @@ class ModelClient:
                                                headers={"Authorization": "Bearer " + settings.llm_api_key.get_secret_value()})
                     logger.info("model_response stage=%s attempt=%s status=%s duration_s=%.1f",
                                 schema.__name__, attempt + 1, response.status_code, time.monotonic() - started)
-                    set_fields(span, http_status=response.status_code)
                     if response.status_code >= 400:
                         retry = response.status_code in {429, 500, 502, 503, 504} and attempt == 0
-                        model_failure(span, "LLM_UPSTREAM_ERROR", stage="upstream_http", attempt=attempt + 1, will_retry=retry)
+                        model_failure(span, "LLM_UPSTREAM_ERROR", stage="upstream_http", attempt=attempt + 1,
+                                      will_retry=retry, http_status=response.status_code)
                         if retry:
                             continue
                         raise AppError(502, "LLM_UPSTREAM_ERROR", "模型服务请求失败，请检查密钥、模型名、视觉能力和接口兼容性。")
@@ -85,18 +97,13 @@ class ModelClient:
                         model_failure(span, "LLM_TIMEOUT", stage="deadline", attempt=attempt + 1)
                         raise AppError(504, "LLM_TIMEOUT", "解析操作超时，请稍后重试。")
                     phase = "response_envelope"
-                    document = response.json()
-                    choice = document["choices"][0]
-                    if not isinstance(choice, dict):
-                        raise TypeError("Invalid model choice")
-                    llm_response_fields(span, document, choice)
+                    choice = first_completion_choice(response, span, content_settings=content_settings)
                     if choice.get("finish_reason") == "length":
                         logger.warning("model_output_truncated stage=%s attempt=%s", schema.__name__, attempt + 1)
                         model_failure(span, "LLM_OUTPUT_TRUNCATED", stage="response_content", attempt=attempt + 1)
                         raise AppError(502, "LLM_OUTPUT_TRUNCATED", "模型输出因长度限制被截断，请精简材料后重试；已停止重复生成相同内容。")
                     phase = "response_content"
                     raw = choice["message"]["content"]
-                    set_fields(span, output_chars=len(raw) if isinstance(raw, str) else None)
                     if not isinstance(raw, str) or len(raw) > 200_000:
                         raise ValueError("invalid model content")
                     raw = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw.strip())
@@ -148,7 +155,7 @@ class ModelClient:
                             + "：" + reasons.get(error["type"], "格式不符合要求") for error in errors[:3]
                         )
                         diagnostic["validation_details"] = details
-                    if not sensitive:
+                    if not sensitive and content_settings is None:
                         failed_output_preview(span, settings, raw)
                     model_failure(span, "LLM_OUTPUT_INVALID", stage=phase, attempt=attempt + 1,
                                   exception=exc, will_retry=attempt == 0, **diagnostic)

@@ -4,8 +4,10 @@ from dataclasses import asdict
 import re
 from uuid import uuid4
 
-from app.agents.job_search_agent import job_filters, missing_job_fields
-from app.agents.planner import CARD_NUMBER, REFERENCE, Task, supplied_jd
+from app.agents.job_search_agent import NUMBER_TEXT, job_filters, missing_job_fields, number_value
+from app.agents.planner import REFERENCE, Task, execute_plan, public_step, supplied_jd
+from app.core.errors import AppError
+from app.schemas.agent import AgentInput, KnowledgeScope
 from app.services.boss_service import CITIES
 
 
@@ -17,11 +19,11 @@ SHORT_FILTER = re.compile(
 )
 ROLE = re.compile(r"^(?:(?:目标|岗位方向)(?:岗位)?\s*(?:是|为|[:：])\s*)?([^。！？!?\n]{2,70})$")
 ROLE_WORDS = re.compile(r"工程师|开发|后端|前端|测试|运营|算法|产品|数据|安全|设计|Agent|Java|Python", re.I)
-NUMBER = re.compile(r"^[\s#]*(?:选|用|按)?\s*([一二三四五六七八九十]|[0-9０-９]{1,2})\s*[。！!]?\s*$")
+NUMBER = re.compile(rf"^[\s#]*(?:选|用|按)?\s*({NUMBER_TEXT})\s*[。！!]?\s*$")
 
 ORDINAL = re.compile(
     r"^(?:我选|(?:那就|就)?(?:选|按|用|改成)?)\s*"
-    r"第\s*(?:[一二三四五六七八九十]|[0-9０-９]{1,2})\s*(?:个|条|项)(?:岗位|职位)?\s*"
+    rf"第\s*{NUMBER_TEXT}\s*(?:个|条|项)(?:岗位|职位)?\s*"
     r"(?:吧|继续|就行)?[。！!\s]*$"
 )
 
@@ -31,8 +33,7 @@ def selected_number(text):
     found = found or NUMBER.fullmatch(text)
     if not found:
         return None
-    value = found[1]
-    return CARD_NUMBER[value] if value in CARD_NUMBER else int(value)
+    return number_value(found[1])
 
 
 def resume_request(checkpoint, body, message):
@@ -67,6 +68,45 @@ def resume_request(checkpoint, body, message):
     if CONTINUE.fullmatch(message):
         return tasks, next(task.id for task in tasks if task.id in pending), checkpoint["jd_text"]
     return None
+
+
+def pending_search(checkpoint, query):
+    if not checkpoint:
+        return None
+    for item in checkpoint["tasks"]:
+        if item["waiting"] == "boss_connection" and item["intent"] == "job_search":
+            if item["args"] != query:
+                raise AppError(409, "BOSS_QUERY_CHANGED", "待恢复的计划与查询条件不一致。")
+            return Task(**item)
+    return None
+
+
+async def continue_after_search(checkpoint, search, cards, step, *, store, model, settings, database, user_id, deadline):
+    # The connection endpoint already fetched this batch. Replay only its dependents.
+    search.waiting = ""
+    tasks = [search if item["id"] == search.id else Task(**item) for item in checkpoint["tasks"]]
+    completed = public_step(search, "completed", step["summary"])
+    saved = {
+        **checkpoint,
+        "plan": [completed if item["id"] == search.id else item for item in checkpoint["plan"]],
+        "tool_steps": [step if item.get("boss_query") == search.args else item for item in checkpoint["tool_steps"]],
+        "outputs": {**checkpoint["outputs"], search.id: {"cards": cards, "job_search_condition": search.args}},
+        "job_cards": cards,
+    }
+    scope = KnowledgeScope.model_validate(saved["scope"])
+    body = AgentInput(message=saved["question"], resume_id=saved["resume_id"],
+                      resume_revision=saved["resume_revision"], jd_text=saved["jd_text"])
+    result = await execute_plan(
+        tasks, body, store, body.resume_revision, None, model, saved["previous_jobs"],
+        database=database, settings=settings, user_id=user_id, scope=scope,
+        question=saved["question"], deadline=deadline, checkpoint=saved,
+    )
+    pending = save_checkpoint(
+        tasks, result, question=saved["question"], jd_text=body.jd_text, scope=scope,
+        resume_id=body.resume_id, revision=body.resume_revision, intent_trace=saved["intent_trace"],
+        previous_jobs=saved["previous_jobs"], task_id=saved["task_id"],
+    )
+    return result, pending
 
 
 def save_checkpoint(tasks, result, *, question, jd_text, scope, resume_id, revision, intent_trace, previous_jobs, task_id=None):

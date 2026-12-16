@@ -26,6 +26,8 @@ from app.services.boss_parser import blocked_page
 ROOT = Path(__file__).resolve().parents[2]
 LIST_RESPONSE = "wapi/zpgeek/search/joblist"
 CONNECTION_MARKER = ".jobpilot_connection"
+LOGIN_EXPIRED = "BOSS 直聘登录已过期，请重新连接后继续查询。"
+LOGIN_UNCONFIRMED = "未能读取 BOSS 直聘岗位信息，登录可能已过期，请重新连接后继续查询。"
 LIST_WARNING = "岗位要求来自搜索列表的技能与标签，未请求完整职位详情。"
 logger = logging.getLogger("jobpilot.boss_drission")
 
@@ -63,8 +65,8 @@ def lock_profile(profile):
 def open_page(settings, connection_id=None):
     profile = profile_path(settings)
     with lock_profile(profile):
-        if connection_id is not None and read_connection(profile) != connection_id:
-            raise AppError(409, "BOSS_CONNECT_REQUIRED", "请先连接 BOSS 直聘，再查询岗位。")
+        if connection_id is not None and require_connection(settings) != connection_id:
+            raise AppError(409, "BOSS_CONNECT_REQUIRED", "连接已变化，请重新查询。")
         with launch_page(settings, profile) as page:
             yield page
 
@@ -74,6 +76,29 @@ def read_connection(profile):
         return (profile / CONNECTION_MARKER).read_text(encoding="utf-8").strip() or None
     except FileNotFoundError:
         return None
+
+
+def connection_state(settings):
+    """The marker is replaced only on successful connection, never on search."""
+    profile = profile_path(settings)
+    try:
+        with (profile / CONNECTION_MARKER).open(encoding="utf-8") as marker:
+            connection = marker.read().strip()
+            expires_at = os.fstat(marker.fileno()).st_mtime + settings.boss_connection_ttl_seconds
+    except FileNotFoundError:
+        return None, None
+    if not connection or time.time() >= expires_at:
+        return None, expires_at
+    return connection, expires_at
+
+
+def require_connection(settings):
+    connection, expires_at = connection_state(settings)
+    if connection:
+        return connection
+    if expires_at is not None:
+        raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_EXPIRED)
+    raise AppError(409, "BOSS_CONNECT_REQUIRED", "请先连接 BOSS 直聘，再查询岗位。")
 
 
 @contextmanager
@@ -139,7 +164,7 @@ def parse_job_response(body) -> list[JobCard]:
     if "code" not in body:
         raise invalid_job_response("missing_status_code", field_path="code")
     if body["code"] != 0:
-        raise AppError(503, "BOSS_LOGIN_REQUIRED", "BOSS直聘未允许本次职位查询，请在专用招聘浏览器中完成登录或验证后重试。")
+        raise AppError(503, "BOSS_LOGIN_REQUIRED", LOGIN_UNCONFIRMED)
     data = body.get("zpData")
     if not isinstance(data, dict):
         raise invalid_job_response("invalid_job_data", field_path="zpData")
@@ -153,9 +178,8 @@ def parse_job_response(body) -> list[JobCard]:
         value = item.get(name)
         return value.strip()[:limit] if isinstance(value, str) else ""
 
-    candidates = job_list[:60]
     invalid_items = invalid_ids = missing_titles = missing_companies = 0
-    for item in candidates:
+    for item in job_list:
         if not isinstance(item, dict):
             invalid_items += 1
             continue
@@ -185,10 +209,10 @@ def parse_job_response(body) -> list[JobCard]:
             source_url=f"https://www.zhipin.com/job_detail/{job_id}.html", fetched_at=fetched_at,
         ))
         seen.add(job_id)
-    if candidates and not result:
+    if job_list and not result:
         raise invalid_job_response(
             "no_valid_job_cards", field_path="zpData.jobList", job_items_received=len(job_list),
-            job_items_checked=len(candidates), invalid_items=invalid_items, invalid_ids=invalid_ids,
+            job_items_checked=len(job_list), invalid_items=invalid_items, invalid_ids=invalid_ids,
             missing_titles=missing_titles, missing_companies=missing_companies,
         )
     return result
@@ -203,11 +227,15 @@ def wait_job_packet(page, deadline, allow_verification=False, distinguish_verifi
             url = urlsplit(packet.url)
             if url.hostname == "www.zhipin.com" and url.path.startswith("/wapi/zpgeek/search/joblist"):
                 return packet
-        if not allow_verification and blocked_page(page.url, page.html):
-            if distinguish_verification and any(part in urlsplit(page.url).path.casefold() for part in ("/security", "/verify")):
+        if allow_verification:
+            continue
+        html = page.html
+        if blocked_page(page.url, html):
+            if distinguish_verification and (any(part in urlsplit(page.url).path.casefold() for part in ("/security", "/verify"))
+                                             or re.search("请完成验证|安全验证|滑动验证|异常访问|访问过于频繁", BeautifulSoup(html, "html.parser").get_text())):
                 raise AppError(503, "BOSS_VERIFICATION_REQUIRED", "BOSS 直聘要求安全验证，请重新连接后在浏览器中完成验证。")
             if distinguish_verification:
-                raise AppError(503, "BOSS_LOGIN_REQUIRED", "当前无法读取 BOSS 职位列表，请在专用浏览器中登录。")
+                raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_EXPIRED)
             raise AppError(503, "BOSS_LOGIN_REQUIRED", "BOSS直聘要求搜索页验证，请运行登录助手在专用浏览器中手动完成验证后重试。")
     raise AppError(504, "BOSS_TIMEOUT", "等待浏览器职位列表响应超时，未取得岗位。")
 
@@ -230,13 +258,50 @@ def has_account_menu(page):
     return "退出登录" in account_controls(page)
 
 
-def salary_requires_login(page, jobs):
+def login_prompt_visible(page):
+    controls = account_controls(page)
+    return "退出登录" not in controls and bool(controls & {"登录", "登录/注册", "登录 / 注册", "登录｜注册"})
+
+
+def check_search_access(page, jobs):
+    # Inspect the raw list before filtering. Zero local matches do not imply a lost login.
     if any(re.search(r"登录(?:后|查看)|请先登录", job.salary) for job in jobs):
-        return True
-    if jobs and all(job.salary == "未提供" for job in jobs):
-        controls = account_controls(page)
-        return "退出登录" not in controls and bool(controls & {"登录", "登录/注册", "登录 / 注册", "登录｜注册"})
-    return False
+        raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_EXPIRED)
+    if all(job.salary == "未提供" for job in jobs) and login_prompt_visible(page):
+        raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_EXPIRED)
+    if not jobs and not has_account_menu(page):
+        empty = BeautifulSoup(page.html, "html.parser").select_one(".search-job-result-empty, .job-empty, .search-none")
+        if not empty:
+            raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_UNCONFIRMED)
+
+
+def collect_more(page, query, jobs, body, deadline, cancel=None):
+    """Scroll the normal result list while the site reports more jobs."""
+    from app.services.boss_service import BossJobService
+
+    seen = {job.job_id for job in jobs}
+    while time.monotonic() < deadline - 1 and not (cancel and cancel.is_set()):
+        if isinstance(body, (str, bytes)):
+            body = json.loads(body)  # already validated by parse_job_response
+        if not body["zpData"].get("hasMore") or len(BossJobService._filter(jobs, query)) >= query.limit:
+            break
+        page.scroll.to_bottom()
+        try:
+            packet = wait_job_packet(page, min(deadline - 1, time.monotonic() + 4),
+                                     distinguish_verification=True, cancel=cancel)
+            if not packet:
+                break
+            body = packet.response.body
+            more = [job for job in parse_job_response(body) if job.job_id not in seen]
+        except AppError as exc:
+            if exc.code == "BOSS_TIMEOUT":
+                break
+            raise
+        if not more:
+            break
+        seen.update(job.job_id for job in more)
+        jobs.extend(more)
+    return jobs
 
 
 def collect_jobs(settings, query, deadline, connection_id=None):
@@ -250,12 +315,21 @@ def collect_jobs(settings, query, deadline, connection_id=None):
                 if remaining <= 0:
                     raise AppError(504, "BOSS_TIMEOUT", "启动浏览器超时。")
                 open_search(page, search_url(query), remaining)
-                packet = (wait_job_packet(page, deadline, distinguish_verification=True) if connection_id
-                          else wait_job_packet(page, deadline))
-                jobs = parse_job_response(packet.response.body)
-                if connection_id and salary_requires_login(page, jobs):
-                    raise AppError(503, "BOSS_LOGIN_REQUIRED", "BOSS 要求登录后查看岗位薪资，请重新连接后再试。")
-                return jobs, [LIST_WARNING]
+                try:
+                    # Leave time to inspect login controls and close the browser before the service timeout.
+                    packet = wait_job_packet(page, deadline - 1 if connection_id else deadline,
+                                             distinguish_verification=bool(connection_id))
+                    jobs = parse_job_response(packet.response.body)
+                    if connection_id:
+                        check_search_access(page, jobs)
+                    return collect_more(page, query, jobs, packet.response.body, deadline), [LIST_WARNING]
+                except AppError as exc:
+                    if connection_id and exc.code in {"BOSS_RESPONSE_INVALID", "BOSS_TIMEOUT"}:
+                        if login_prompt_visible(page):
+                            raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_EXPIRED) from exc
+                        if exc.code == "BOSS_RESPONSE_INVALID" and not has_account_menu(page):
+                            raise AppError(409, "BOSS_LOGIN_REQUIRED", LOGIN_UNCONFIRMED) from exc
+                    raise
             finally:
                 page.listen.stop()
     except AppError:

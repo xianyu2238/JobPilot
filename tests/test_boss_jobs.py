@@ -57,7 +57,15 @@ def test_login_links_are_not_misclassified_as_blocked_jobs():
     assert not blocked_page("https://www.zhipin.com/web/geek/job", "加载中，请稍候")
 
 
-def test_service_caps_three_filters_city_and_caches(settings):
+def test_job_count_excludes_selection_and_ordinal():
+    from app.agents.job_search_agent import job_arguments
+
+    assert "limit" not in job_arguments("搜索上海开发实习岗位，然后我选一个")[0]
+    assert "limit" not in job_arguments("搜索上海开发实习岗位，再按第十二个岗位修改简历")[0]
+    assert job_arguments("先搜一下上海前十二条开发实习岗位")[0]["limit"] == 12
+
+
+def test_service_defaults_to_three_filters_city_and_caches_by_limit(settings):
     calls = []
     def collect(query, deadline):
         calls.append(query)
@@ -70,6 +78,12 @@ def test_service_caps_three_filters_city_and_caches(settings):
     assert all(job.location.startswith("上海") for job in first.jobs)
     assert len(calls) == 1 and second.cached and not first.cached
     assert second.jobs[0].fetched_at == first.jobs[0].fetched_at
+    for limit in (1, 5, 8):
+        result = asyncio.run(service.search(query.model_copy(update={"limit": limit})))
+        assert len(result.jobs) == min(limit, 5)
+        assert not result.cached
+        if limit == 8:
+            assert "取得 5 条" in result.warnings[-1]
 
 
 def test_service_keeps_salary_units_and_separates_internships(settings):
@@ -161,6 +175,23 @@ def test_direct_search_api_returns_real_collector_data(client, application):
     assert response.status_code == 200, response.text
     assert len(response.json()["jobs"]) == 3
     assert client.post("/api/jobs/boss/search", json={"keyword": "Python", "city": "上海"}).status_code == 422
+
+
+@pytest.mark.parametrize("quantity,expected", [("2条", 2), ("十二个", 12), ("", 3)])
+def test_agent_search_uses_user_count_over_model(client, application, quantity, expected):
+    from test_agent import provider, tool_call
+
+    application.state.boss_jobs = BossJobService(application.state.settings, collector=lambda *_: (sample_jobs(15), []))
+
+    def complete(body):
+        if body["messages"][-1]["role"] == "tool":
+            return {"content": "请查看卡片。"}
+        return tool_call("search_boss_jobs", {"keyword": "Python", "city": "上海", "job_type": "fulltime", "limit": 9})
+
+    provider(application, complete)
+    response = client.post("/api/agent/chat", json={"message": f"搜{quantity}上海 Python 后端全职岗位"})
+    assert response.status_code == 200, response.text
+    assert len(response.json()["job_cards"]) == expected
 
 
 def test_agent_search_cards_are_tool_artifacts_and_followup_does_not_recrawl(client, application):

@@ -6,7 +6,7 @@ JobPilot 是一款 AI 求职助手，支持从 PDF 或图片整理简历、搜�
 
 ## Agent 助手聊天页
 
-启动 Streamlit 后先注册、登录，侧边栏提供「个人信息」「Agent 助手」「历史记录」和「账户设置」。「个人信息」负责上传、识别、编辑与保存，识别成功自动保存；重新上传会替换当前内容，需要明确确认，不保留历史简历。目标岗位输入、修改建议与学习计划在助手对话中。
+登录后打开「Agent 助手」，在左侧搜索或点击对话摘要即可切换会话。右上角「对话设置」可以粘贴 JD 和筛选知识库。打开对应的历史对话即可查看简历修改建议和学习计划。「个人信息」负责上传、识别、编辑与保存，重新上传需要确认替换当前内容。
 
 Main Agent 使用 LangGraph 识别意图、处理澄清、调度专业 Agent 并汇总一轮结果。组合任务按依赖执行，缺少条件时可以在后续消息中补充并恢复计划。
 
@@ -21,6 +21,10 @@ Main Agent 使用 LangGraph 识别意图、处理澄清、调度专业 Agent 并
 首次查询时，在「Agent 助手」点击「连接 BOSS 直聘」，在弹出的专用浏览器中登录并完成网站验证。连接成功后，助手会继续原查询。可在「账户设置」查看状态、重新连接或断开连接。此流程适用于本机运行的 JobPilot。
 
 ## 本地启动（Windows PowerShell）
+
+已配置虚拟环境、`.env` 和数据库后，双击根目录的 **启动JobPilot.cmd**。启动器会检查端口和数据库迁移版本，等待前后端就绪后自动打开 http://127.0.0.1:8501 。保留启动窗口，按 Ctrl+C 同时停止两个服务。后端文档位于 http://127.0.0.1:8000/docs 。
+
+仅验证启动可运行 `.\启动JobPilot.cmd --check`。检查通过后两个服务会自动退出。需要后端热重载时使用下方手动命令。
 
 需要 Python 3.11+、PostgreSQL 和 pgvector。以下命令在项目根目录执行。
 
@@ -96,7 +100,7 @@ Copy-Item .env.example .env
 
 ## Langfuse 跟踪
 
-本地部署 Langfuse v4 后，可在 `.env` 配置 `JOBPILOT_LANGFUSE_BASE_URL`、`JOBPILOT_LANGFUSE_PROJECT_ID` 和项目的 `JOBPILOT_LANGFUSE_PUBLIC_KEY`、`JOBPILOT_LANGFUSE_SECRET_KEY`，再重启后端。Agent 对话、BOSS 连接操作和查询恢复会生成 Trace。聊天及历史记录中可以展开「工具执行记录」进入 Langfuse。上报内容为执行路径、状态、计数和错误码。
+本地部署 Langfuse v4 后，可在 `.env` 配置 `JOBPILOT_LANGFUSE_BASE_URL`、`JOBPILOT_LANGFUSE_PROJECT_ID` 和项目的 `JOBPILOT_LANGFUSE_PUBLIC_KEY`、`JOBPILOT_LANGFUSE_SECRET_KEY`，再重启后端。Agent 对话、BOSS 连接操作和查询恢复会生成 Trace。在 Langfuse 的项目追踪页查看 Trace。上报内容包括执行路径、状态、模型参数、Token 用量和错误码。设置 JOBPILOT_LANGFUSE_CAPTURE_LLM_CONTENT=true 并重启后端，可在开发环境的本机 Langfuse 查看文本模型调用的 Input 和 Output。该开关默认关闭。标记为敏感的结构化请求和图片请求会省略原文。开启后，聊天 Prompt 和模型回复可能包含简历等个人资料，请仅在本机调试时启用。
 
 Langfuse 中的 `llm_calls` 显示每次模型尝试，`state_changes` 显示流程状态变化，`error_trace` 显示失败阶段及可用的字段路径，`final_result` 显示步骤和交付状态。`final_result.receipt` 表示 Streamlit 服务收到了 API 响应。开发环境连接本机 Langfuse 时，可设置 `JOBPILOT_LANGFUSE_CAPTURE_FAILED_OUTPUT=true` 并重启后端，查看截断的失败输出预览。预览会遮蔽常见联系方式和密钥格式，其他业务文本仍可能出现。默认关闭。
 

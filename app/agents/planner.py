@@ -1,19 +1,18 @@
 """Build and execute bounded plans by delegating steps to specialist agents."""
 
+import asyncio
 from dataclasses import dataclass, field
 import json
 import logging
 import re
 import time
-from typing import TypedDict
 
-from langgraph.graph import END, START, StateGraph
 from pydantic import ValidationError
 
 from app.agents.career_agent import CareerAgent
 from app.agents.intent import LABELS
 from app.agents.interview_coach_agent import InterviewCoachAgent
-from app.agents.job_search_agent import JobSearchAgent, job_arguments
+from app.agents.job_search_agent import JobSearchAgent, NUMBER_TEXT, job_arguments, number_value
 from app.core.errors import AppError
 from app.core.telemetry import observe, record_error, set_fields, span_error, state_change
 from app.schemas.agent import KnowledgeSource
@@ -26,8 +25,7 @@ TOOLS = {
     "resume_advice": "suggest_resume_changes", "learning_plan": "create_learning_plan",
     "knowledge": "search_knowledge_base",
 }
-REFERENCE = re.compile(r"第\s*([一二三四五六七八九十]|[0-9０-９]{1,2})\s*(?:个|条|项)")
-CARD_NUMBER = {value: index for index, value in enumerate("一二三四五六七八九十", 1)}
+REFERENCE = re.compile(rf"第\s*({NUMBER_TEXT})\s*(?:个|条|项)")
 PROFILE_SECTIONS = {"项目": "projects", "技能": "skills", "教育": "education", "实习": "experiences"}
 
 
@@ -41,14 +39,14 @@ class Task:
     waiting: str = ""
 
 
-class Execution(TypedDict):
-    progress: list[dict]
-    tool_steps: list[dict]
-    outputs: dict[str, dict]
-    job_cards: list
-    advice_results: list
-    knowledge_sources: list
-    new_job_search: bool
+@dataclass
+class StepResult:
+    progress: dict
+    tool_step: dict | None = None
+    output: dict | None = None
+    advice: dict | None = None
+    sources: list[KnowledgeSource] | None = None
+    job_search_performed: bool = False
 
 
 def supplied_jd(question):
@@ -58,14 +56,14 @@ def supplied_jd(question):
 
 def advice_arguments(phrase, question, provided_jd):
     if card := REFERENCE.search(phrase):
-        return {"job_index": CARD_NUMBER[card[1]] if card[1] in CARD_NUMBER else int(card[1])}
+        return {"job_index": number_value(card[1])}
     if provided_jd:
         return {}
     source = supplied_jd(question)
     if source:
         return {"jd_text": source}
     role = re.search(r"(?:针对|面向|以)\s*(.{2,70}?)(?:为目标|制定|做|生成|安排|给我|提供|的学习计划|的简历建议)", phrase)
-    return {"target_role": role[1].strip()} if role else {}
+    return {"target_role": role[1].strip()} if role and role[1].strip() not in {"这个岗位", "这个职位", "该岗位", "该职位"} else {}
 
 
 def make_plan(matches, body, question):
@@ -150,39 +148,51 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
         specialists.append(JobSearchAgent(boss_service))
     owners = {tool.name: specialist for specialist in specialists for tool in specialist.tools}
 
-    async def dispatch(state):
-        task = tasks[len(state["progress"])]
+    scheduled = {}
+    saved_outputs = saved.get("outputs", {})
+    advice_count = len(saved.get("advice_results", []))
+
+    async def dispatch(task):
+        nonlocal advice_count
+        dependencies = []
+        for key in task.depends_on:
+            upstream = await scheduled[key]
+            dependencies.append(upstream.output if upstream.output is not None else saved_outputs.get(key))
+        job_count_before = len(jobs_context["cards"])
+        advice_count_before = advice_count
         with observe("agent.plan.step", step_id=task.id, intent=task.intent,
                      tool_name=TOOLS[task.intent]) as observation:
-            result = await run_step(state, task)
-            status = result["progress"][-1]["status"]
+            result = await run_step(task, dependencies)
+            job_count_after = job_count_before
+            if task.intent == "job_search" and result.output is not None:
+                jobs_context["cards"] = result.output["cards"]
+                job_count_after = len(jobs_context["cards"])
+            if result.advice is not None:
+                advice_count += 1
+            status = result.progress["status"]
             set_fields(observation, step_status=status)
-            steps = result.get("tool_steps", [])
             prior = saved_steps.get(task.id, {})
             state_change("plan_step", step_id=task.id, intent=task.intent,
                          state_before=prior.get("status", "pending"), state_after=status,
                          dependency_steps=",".join(task.depends_on), waiting_for=task.waiting or None,
-                         job_count_before=len(state["job_cards"]),
-                         job_count_after=len(result.get("job_cards", state["job_cards"])),
-                         advice_count_before=len(state["advice_results"]),
-                         advice_count_after=len(result.get("advice_results", state["advice_results"])))
-            if status == "failed" and len(steps) > len(state["tool_steps"]):
-                span_error(observation, steps[-1].get("code"))
-                record_error(steps[-1].get("code"), stage="plan_step", step_id=task.id, tool_name=TOOLS[task.intent])
+                         job_count_before=job_count_before,
+                         job_count_after=job_count_after,
+                         advice_count_before=advice_count_before,
+                         advice_count_after=advice_count_before + (result.advice is not None))
+            if status == "failed" and result.tool_step is not None:
+                code = result.tool_step.get("code")
+                span_error(observation, code)
+                record_error(code, stage="plan_step", step_id=task.id, tool_name=TOOLS[task.intent])
             return result
 
-    async def run_step(state, task):
-        outputs = dict(state["outputs"])
-        progress, steps = list(state["progress"]), list(state["tool_steps"])
-        job_cards, advice_results = list(state["job_cards"]), list(state["advice_results"])
-        sources = list(state["knowledge_sources"])
-        new_job_search = state["new_job_search"]
+    async def run_step(task, dependencies):
         previous = saved_steps.get(task.id)
         if previous and (previous["status"] in {"completed", "failed"} or
                          previous["status"] == "needs_input" and task.id != resume_step):
-            return {"progress": [*progress, previous]}
+            return StepResult(previous)
         status, summary = "completed", ""
-        dependencies = [outputs.get(key) for key in task.depends_on]
+        tool_step = output = advice = sources = None
+        new_job_search = False
         if any(output is None for output in dependencies):
             status, summary = "skipped", "前置任务未完成，需要先解决前一步。"
         elif task.missing:
@@ -221,7 +231,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         raise AppError(422, trace[0]["code"], answer)
                     sources = found
                     summary = answer
-                    outputs[task.id] = {}
+                    output = {}
                 else:
                     name = TOOLS[task.intent]
                     specialist = owners.get(name)
@@ -236,8 +246,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         raise AppError(422, data.get("code", "TOOL_FAILED"), data.get("message", "工具执行失败。"))
                     if task.intent == "job_search":
                         job_cards = response.artifact["jobs"]
-                        jobs_context["cards"] = job_cards
-                        outputs[task.id] = {"cards": job_cards, "job_search_condition": args}
+                        output = {"cards": job_cards, "job_search_condition": args}
                         summary = f"取得 {len(job_cards)} 条岗位。"
                         if response.artifact.get("warnings"):
                             summary += " " + " ".join(response.artifact["warnings"])
@@ -248,13 +257,13 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         names = [item["name"] for item in profile.get("skills", [])
                                  if item.get("level") in {"mentioned", "applied"}]
                         terms = names or [item["title"] for item in profile.get("projects", [])]
-                        outputs[task.id] = {"resume_terms": terms[:6]}
+                        output = {"resume_terms": terms[:6]}
                         summary = f"已读取当前简历（{counts}）。"
                         if names:
                             summary += " 已记录的技能包括 " + "、".join(names[:6]) + "。"
                     else:
-                        advice_results.append(response.artifact)
-                        outputs[task.id] = {}
+                        advice = response.artifact
+                        output = {}
                         if data["resume_suggestions"] or data["learning_suggestions"]:
                             summary = f"已生成{LABELS[task.intent]}。"
                         else:
@@ -265,39 +274,55 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                     "RESUME_NOT_STRUCTURED": "resume", "ADVICE_TARGET_REQUIRED": "target",
                     "ADVICE_JOB_NOT_FOUND": "previous_job",
                 }.get(exc.code, "")
+                if task.intent == "job_search" and exc.code in BOSS_CONTINUABLE_ERRORS:
+                    task.waiting = "boss_connection"
+                    task.args = args
                 status = "needs_input" if task.waiting else "failed"
                 summary, code = exc.message, exc.code
             except (ValidationError, ValueError, TypeError, KeyError) as exc:
                 status, summary, code = "failed", "任务参数或工具结果格式不正确，请核对后重试。", "PLAN_TOOL_INVALID"
                 record_error(code, stage="plan_step_validation", exception=exc)
                 logger.warning("planned_tool_invalid intent=%s", task.intent)
-            steps.append({
+            tool_step = {
                 "tool": TOOLS[task.intent], "status": "success" if status == "completed" else "error",
                 "summary": summary, "code": code,
                 "duration_ms": max(0, round((time.monotonic() - started) * 1000)),
-            })
-            if task.intent == "job_search" and code in BOSS_CONTINUABLE_ERRORS:
-                steps[-1]["boss_query"] = args
-        progress.append(public_step(task, status, summary))
-        return {
-            "progress": progress, "tool_steps": steps, "outputs": outputs,
-            "job_cards": job_cards, "advice_results": advice_results, "knowledge_sources": sources,
-            "new_job_search": new_job_search,
-        }
+            }
+            if task.waiting == "boss_connection":
+                tool_step["boss_query"] = args
+        return StepResult(public_step(task, status, summary), tool_step, output, advice, sources, new_job_search)
 
-    graph = StateGraph(Execution)
-    graph.add_node("dispatch", dispatch)
-    graph.add_edge(START, "dispatch")
-    graph.add_conditional_edges("dispatch", lambda state: END if len(state["progress"]) == len(tasks) else "dispatch",
-                                {END: END, "dispatch": "dispatch"})
-    result = await graph.compile().ainvoke({
-        "progress": [], "tool_steps": saved.get("tool_steps", []),
-        "outputs": saved.get("outputs", {}), "job_cards": saved.get("job_cards", []),
-        "advice_results": saved.get("advice_results", []),
-        "knowledge_sources": [KnowledgeSource.model_validate(source) for source in saved.get("knowledge_sources", [])],
-        "new_job_search": False,
-    }, config={"recursion_limit": len(tasks) + 4})
-    result["plan"] = result.pop("progress")
-    result["answer"] = "\n".join(f"{step['id']}. {step['title']} · {step['summary']}" for step in result["plan"])
-    result["job_search_performed"] = result.pop("new_job_search")
-    return result
+    async with asyncio.TaskGroup() as group:
+        for task in tasks:
+            scheduled[task.id] = group.create_task(dispatch(task))
+
+    results = [scheduled[task.id].result() for task in tasks]
+    plan = [result.progress for result in results]
+    outputs = dict(saved_outputs)
+    tool_steps = list(saved.get("tool_steps", []))
+    if any(item.job_search_performed for item in results):
+        tool_steps = [step for step in tool_steps if not step.get("boss_query")]
+    advice_results = list(saved.get("advice_results", []))
+    job_cards = saved.get("job_cards", [])
+    sources = [KnowledgeSource.model_validate(source) for source in saved.get("knowledge_sources", [])]
+    for task, result in zip(tasks, results, strict=True):
+        if result.output is not None:
+            outputs[task.id] = result.output
+            if task.intent == "job_search":
+                job_cards = result.output["cards"]
+        if result.tool_step is not None:
+            tool_steps.append(result.tool_step)
+        if result.advice is not None:
+            advice_results.append(result.advice)
+        if result.sources is not None:
+            sources = result.sources
+    return {
+        "plan": plan,
+        "answer": "\n".join(f"{step['id']}. {step['title']} · {step['summary']}" for step in plan),
+        "tool_steps": tool_steps,
+        "outputs": outputs,
+        "job_cards": job_cards,
+        "advice_results": advice_results,
+        "knowledge_sources": sources,
+        "job_search_performed": any(result.job_search_performed for result in results),
+    }

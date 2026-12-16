@@ -20,7 +20,7 @@ from app.services.context_memory import fit_chat_messages
 from test_advice_tools import advice_model
 from test_agent import provider, tool_call
 from test_interview import InterviewModel, action, save_resume
-from test_persistence import account, persistent_app  # noqa: F401
+from test_persistence import account
 from test_plan_checkpoint import BossResults, create_resume
 
 

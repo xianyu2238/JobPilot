@@ -2,14 +2,21 @@
 
 from io import BytesIO
 import json
+import os
+from types import SimpleNamespace
+from uuid import uuid4
 
+from alembic import command
+from alembic.config import Config
+from fastapi.testclient import TestClient
 import httpx
 from PIL import Image
 import pymupdf
 import pytest
-from fastapi.testclient import TestClient
+from sqlalchemy.schema import CreateSchema, DropSchema
 
 from app.core.config import Settings
+from app.core.database import build_engine, database_url
 from app.core.llm import ModelClient
 from app.main import create_app
 from app.schemas.business import OCRLine, PageText
@@ -108,3 +115,67 @@ class FakeOCR:
         lines = [OCRLine(text=line, confidence=0.95, box=[[10, index * 20], [500, index * 20], [500, index * 20 + 15], [10, index * 20 + 15]])
                  for index, line in enumerate(TEXT.splitlines())]
         return PageText(page=page, text=TEXT, method="local_ocr", lines=lines, width=600, height=800), []
+
+
+@pytest.fixture
+def persistent_app(tmp_path):
+    raw = os.environ.get("JOBPILOT_TEST_DATABASE_URL")
+    admin, schema = None, None
+    if raw:
+        admin_settings = Settings(_env_file=None, environment="test", database_url=raw)
+        admin = build_engine(admin_settings)
+        schema = "jobpilot_test_" + uuid4().hex
+        with admin.begin() as connection:
+            connection.execute(CreateSchema(schema))
+        raw = database_url(admin_settings).update_query_dict({"options": "-csearch_path=" + schema}).render_as_string(hide_password=False)
+    else:
+        raw = f"sqlite:///{tmp_path / 'app.db'}"
+    settings = Settings(_env_file=None, environment="test", database_url=raw, data_directory=str(tmp_path / "files"),
+        llm_base_url="https://model.example/v1", llm_api_key="test", llm_model="synthetic",
+        boss_profile_path=str(tmp_path / "boss"), boss_storage_state_path=str(tmp_path / "boss.json"))
+    application = create_app(settings)
+    with application.state.database.engine.begin() as connection:
+        config = Config("alembic.ini")
+        config.attributes["connection"] = connection
+        command.upgrade(config, "head")
+    application.state.model = ModelClient(settings, transport=httpx.MockTransport(fake_completion))
+    application.state.ocr = FakeOCR()
+    yield application
+    application.state.database.dispose()
+    if admin:
+        with admin.begin() as connection:
+            connection.execute(DropSchema(schema, cascade=True))
+        admin.dispose()
+
+
+def connect_frontend(monkeypatch, backend):
+    """Send the real frontend client's HTTP requests to an in-process test backend."""
+    import frontend.api_client as api
+
+    paths = []
+
+    def relay(request):
+        paths.append(request.url.path)
+        response = backend.request(
+            request.method, request.url.raw_path.decode("ascii"),
+            headers=dict(request.headers), content=request.content,
+        )
+        return httpx.Response(response.status_code, headers=response.headers, content=response.content)
+
+    def client(**kwargs):
+        return httpx.Client(transport=httpx.MockTransport(relay), **kwargs)
+
+    monkeypatch.setattr(api, "httpx", SimpleNamespace(Client=client, Timeout=httpx.Timeout, RequestError=httpx.RequestError))
+    return paths
+
+
+@pytest.fixture
+def page_backend(monkeypatch, persistent_app):
+    with TestClient(persistent_app) as backend:
+        connect_frontend(monkeypatch, backend)
+        yield backend
+
+
+@pytest.fixture
+def frontend_requests(monkeypatch, client):
+    return connect_frontend(monkeypatch, client)

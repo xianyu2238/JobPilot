@@ -9,6 +9,31 @@ from app.services.boss_service import CITIES
 from app.services.match_service import MatchService
 
 
+DIGITS = {"零": 0, "两": 2, **{c: i for i, c in enumerate("一二三四五六七八九", 1)}}
+NUMBER_TEXT = r"(?:\d{1,9}|[一二两三四五六七八九十百零]{1,7})"
+COUNT = re.compile(rf"(?<![\d一二两三四五六七八九十百零])(?:前\s*)?({NUMBER_TEXT})\s*(?:条|个|份|家|则)(?!月|星期|工作日|小时|建议|计划|简历|学习|项目)")
+
+
+def number_value(value):
+    if value.isdecimal():
+        return int(value)
+    total = digit = 0
+    for char in value:
+        if char in "十百":
+            total += (digit or 1) * (10 if char == "十" else 100)
+            digit = 0
+        else:
+            digit = DIGITS[char]
+    return total + digit
+
+
+def search_count(phrase):
+    for match in COUNT.finditer(phrase):
+        if not re.search(r"(?:第|选择?|挑选?|挑出|给我写|制定|生成|做)\s*$", phrase[:match.start()]):
+            return match
+    return None
+
+
 def job_filters(phrase):
     cities = [city for city in CITIES if city in phrase]
     internship, fulltime = "实习" in phrase, "全职" in phrase
@@ -27,10 +52,14 @@ def missing_job_fields(args):
 def job_arguments(phrase):
     args = job_filters(phrase)
     keyword = phrase
+    if count := search_count(phrase):
+        args["limit"] = number_value(count[1])
+        keyword = phrase[:count.start()] + phrase[count.end():]
     for city in CITIES:
         keyword = keyword.replace(city + "市", "").replace(city, "")
-    keyword = re.sub(r"^(?:请|先|帮我|给我|在|通过|BOSS直聘|BOSS|[\s，,])*(?:搜索|搜|找|查找|查一下|查|检索)?\s*", "", keyword, flags=re.I)
-    keyword = re.sub(r"(?:全职|日常实习|暑期实习|实习生|实习|岗位|职位|招聘|的薪资|薪资|的待遇|待遇)", "", keyword).strip(" ，,。！？!?")
+    keyword = re.sub(r"^(?:请|先|帮我|给我|在|通过|BOSS直聘|BOSS|[\s，,])*(?:搜索|搜|找|查找|查一下|查|检索)?(?:一下)?\s*", "", keyword, flags=re.I)
+    keyword = re.sub(r"(?:全职|日常实习|暑期实习|实习生|实习|的?岗位|的?职位|招聘|的薪资|薪资|的待遇|待遇)", "", keyword).strip(" ，,。！？!?")
+    keyword = keyword.strip(" 的")
     if keyword and len(keyword) <= 80:
         args["keyword"] = keyword
     return args, missing_job_fields(args)

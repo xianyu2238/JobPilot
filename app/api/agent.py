@@ -1,5 +1,6 @@
 """Natural-language assistant and temporary session cleanup."""
 
+import asyncio
 import time
 
 from fastapi import APIRouter, Request, Response
@@ -7,8 +8,10 @@ from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field
 from starlette.concurrency import run_in_threadpool
 
-from app.agents.graph import chat
+from app.agents.graph import PROFILE_TOOLS, chat
 from app.agents.job_search_agent import JobSearchAgent
+from app.agents.plan_checkpoint import clarification, continue_after_search, pending_search
+from app.agents.tools import require_resume
 from app.schemas.agent import AgentInput, AgentResponse
 from app.api.context import boss_jobs, store, sessions
 from app.core.errors import AppError
@@ -45,6 +48,20 @@ async def agent_chat(body: AgentInput, request: Request):
     )
 
 
+def continuation_response(session_id, answer, metadata):
+    response = AgentResponse(
+        session_id=session_id, answer=answer, tool_steps=metadata["tool_steps"],
+        job_cards=metadata["job_cards"], pending_clarification=metadata.get("pending_clarification"),
+        plan=metadata.get("plan", []), intent_trace=metadata.get("intent_trace", []),
+        advice_results=metadata.get("advice_results", []), knowledge_sources=metadata.get("knowledge_sources", []),
+        **trace_reference(),
+    )
+    finish_agent(metadata["tool_steps"], job_count=len(response.job_cards),
+                 needs_input=bool(response.pending_clarification), plan=metadata.get("plan", []),
+                 advice_count=len(response.advice_results), source_count=len(response.knowledge_sources))
+    return response
+
+
 @router.post("/sessions/{session_id}/boss/resume", response_model=AgentResponse)
 async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
     repository = sessions(request)
@@ -56,20 +73,23 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
         metadata = recent.additional_kwargs if isinstance(recent, AIMessage) else {}
         trace_fields(previous_trace_id=metadata.get("trace_id"))
         query = body.model_dump()
-        clarification = metadata.get("pending_clarification")
         if metadata.get("boss_continuation") == query:
-            finish_agent(metadata["tool_steps"], job_count=len(metadata["job_cards"]))
-            return AgentResponse(session_id=session_id, answer=recent.content, tool_steps=metadata["tool_steps"],
-                                 job_cards=metadata["job_cards"], pending_clarification=clarification,
-                                 **trace_reference())
+            return continuation_response(session_id, recent.content, metadata)
         if not any(step.get("boss_query") == query for step in metadata.get("tool_steps", [])):
             raise AppError(409, "BOSS_QUERY_CHANGED", "该岗位查询已结束或对话有更新，请重新发起查询。")
-        started = time.monotonic()
-        result = await JobSearchAgent.search(boss_jobs(request), body)
-        cards = [job.model_dump(mode="json") for job in result.jobs]
+        app = request.app.state
         owner_store = store(request)
-        if cards and hasattr(owner_store, "save_cards"):
-            owner_store.save_cards(cards)
+        checkpoint = metadata.get("pending_plan") if metadata.get("plan") else None
+        search = pending_search(checkpoint, query)
+        if search and checkpoint["resume_id"]:
+            resume = await run_in_threadpool(owner_store.get, checkpoint["resume_id"], "resume")
+            if resume.response.revision != checkpoint["resume_revision"]:
+                raise AppError(409, "RESUME_VERSION_CONFLICT", "简历已更新，请取消计划并用当前简历重新发起。")
+        started = time.monotonic()
+        deadline = started + app.settings.agent_timeout_seconds
+        async with asyncio.timeout(app.settings.agent_timeout_seconds):
+            result = await JobSearchAgent.search(boss_jobs(request), body)
+        cards = [job.model_dump(mode="json") for job in result.jobs]
         answer = f"已取得 {len(cards)} 条符合条件的 BOSS 岗位。" if cards else "这次没有找到符合原条件的 BOSS 岗位。"
         steps = [{
             "tool": "search_boss_jobs", "status": "success",
@@ -79,10 +99,34 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
         reference = trace_reference()
         recovered = {**metadata, "tool_steps": steps, "job_cards": cards, "boss_continuation": query,
                      "resume_backed": False, "context_reset": False, **reference}
+        if search:
+            user = getattr(request.state, "user", None)
+            async with asyncio.timeout(deadline - time.monotonic()):
+                resumed, pending = await continue_after_search(
+                    checkpoint, search, cards, steps[0], store=owner_store, model=app.model,
+                    settings=app.settings, database=app.database, user_id=user.id if user else None, deadline=deadline,
+                )
+            answer = resumed["answer"]
+            recovered.pop("pending_plan", None)
+            recovered.pop("pending_clarification", None)
+            if pending:
+                recovered.update(pending_plan=pending, pending_clarification=clarification(pending))
+            recovered.update(plan=resumed["plan"], tool_steps=resumed["tool_steps"], job_search_condition=query)
+            if resumed["advice_results"]:
+                recovered["advice_results"] = resumed["advice_results"]
+                recovered["selected_agent"] = "career_agent"
+            recovered["resume_backed"] = any(
+                step["tool"] in PROFILE_TOOLS and step["status"] == "success" for step in resumed["tool_steps"]
+            )
+            if recovered["resume_backed"]:
+                await run_in_threadpool(require_resume, owner_store, checkpoint["resume_id"], checkpoint["resume_revision"])
+        response = continuation_response(session_id, answer, recovered)
+        if cards and hasattr(owner_store, "save_cards"):
+            await run_in_threadpool(owner_store.save_cards, cards)
         committed = history + [AIMessage(content=answer, additional_kwargs=recovered)]
-        finish_agent(steps, job_count=len(cards), needs_input=bool(clarification))
-        return AgentResponse(session_id=session_id, answer=answer, tool_steps=steps, job_cards=result.jobs,
-                             pending_clarification=clarification, **reference)
+        return response
+    except TimeoutError:
+        raise AppError(504, "AGENT_TIMEOUT", "恢复计划超时，请稍后重试。") from None
     finally:
         await run_in_threadpool(repository.finish, session_id, None, committed, new_messages=1)
 

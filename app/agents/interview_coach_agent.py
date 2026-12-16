@@ -23,24 +23,7 @@ EMPTY_MESSAGES = {
 }
 
 
-CAREER_REQUEST = re.compile(
-    r"招聘|薪资|薪酬|工资|待遇|在招|投递|全职|日常实习|暑期实习|实习岗位|实习机会|BOSS(?:直聘)?|(?<![A-Z])JD(?![A-Z])|简历|个人信息|我的(?:经历|项目|技能)|"
-    r"岗位要求|职位要求|学习计划|学习路线|学习规划|我适合|"
-    r"(?:搜|找|查|推荐|看看)[^。！？；\n]{0,24}(?:岗位|职位)(?!.{0,7}面试题)",
-    re.IGNORECASE,
-)
 GREETING = re.compile(r"^(?:你好|您好|嗨|谢谢|再见|早上好|晚上好|你能做什么)[\s，。！？!?.]*$")
-
-
-def knowledge_intent(message, *, job_filter=False, last_knowledge=False):
-    question = message.strip()
-    if REQUEST.search(question):
-        return "knowledge"
-    if job_filter or CAREER_REQUEST.search(question) or GREETING.fullmatch(question):
-        return "general"
-    if last_knowledge and FOLLOW_UP.match(question):
-        return "knowledge"
-    return "probe"
 
 
 def knowledge_query(query, history, scope):

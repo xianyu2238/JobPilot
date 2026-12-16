@@ -1,4 +1,4 @@
-"""Explicit Agent spans for Langfuse. Record control flow, never request content."""
+"""Explicit Agent spans for Langfuse. Record control flow and opt-in LLM content."""
 
 from base64 import b64encode
 from contextlib import contextmanager
@@ -6,6 +6,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from hashlib import sha256
 import hmac
+import json
 import logging
 from pathlib import Path
 import re
@@ -188,22 +189,63 @@ def prompt_version(template):
     return sha256(template.encode("utf-8")).hexdigest()[:16]
 
 
-def llm_response_fields(span, response, choice, raw=None):
+def llm_content_enabled(settings):
+    return (
+        settings.langfuse_capture_llm_content
+        and settings.environment == "development"
+        and urlsplit(settings.langfuse_base_url).hostname in {"localhost", "127.0.0.1", "::1"}
+    )
+
+
+def llm_content_json(value, settings):
+    serialized = json.dumps(value, ensure_ascii=False)
+    for secret in (settings.llm_api_key, settings.langfuse_public_key, settings.langfuse_secret_key):
+        key = secret.get_secret_value()
+        if key:
+            serialized = serialized.replace(json.dumps(key, ensure_ascii=False)[1:-1], "[redacted]")
+    return re.sub(r"(?i)\b(?:Bearer +[A-Za-z0-9._~+/=-]+|(?:sk|pk)-[A-Za-z0-9_-]{8,})", "[redacted]", serialized)
+
+
+def llm_request_fields(span, body, *, content_settings):
+    if not span.is_recording():
+        return
+    span.set_attribute("langfuse.observation.model.name", body["model"])
+    parameters = {
+        key: body[key] for key in
+        ("temperature", "top_p", "max_tokens", "response_format", "tool_choice", "enable_thinking")
+        if key in body
+    }
+    if parameters:
+        span.set_attribute("langfuse.observation.model.parameters", json.dumps(parameters, ensure_ascii=False))
+    if content_settings is not None:
+        span.set_attribute("langfuse.observation.input", llm_content_json(body["messages"], content_settings))
+
+
+def llm_response_fields(span, response, choice, *, content_settings):
+    if not span.is_recording():
+        return
     usage = response.get("usage")
     if isinstance(usage, dict):
-        for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
-            value = usage.get(key)
+        details = {}
+        for source, target in (("prompt_tokens", "input"), ("completion_tokens", "output"), ("total_tokens", "total")):
+            value = usage.get(source)
             if type(value) is int and 0 <= value < 2**63:
-                set_fields(span, **{key: value})
+                details[target] = value
+        if details:
+            span.set_attribute("langfuse.observation.usage_details", json.dumps(details))
     reason = choice.get("finish_reason")
     set_fields(span, finish_reason=reason if isinstance(reason, str) and reason in {
         "stop", "length", "tool_calls", "content_filter", "function_call",
-    } else None, output_chars=len(raw) if isinstance(raw, str) else None)
+    } else None)
+    if content_settings is not None and isinstance(choice.get("message"), dict):
+        span.set_attribute("langfuse.observation.output", llm_content_json(choice["message"], content_settings))
 
 
 def model_failure(span, code, *, stage, attempt, will_retry=False, exception=None, **fields):
     span_error(span, code)
-    set_fields(span, result_status="error", validation_stage=stage, will_retry=will_retry, **fields)
+    span.set_attribute("langfuse.observation.level", "ERROR")
+    span.set_attribute("langfuse.observation.status_message", f"{error_code(code)} ({stage})")
+    set_fields(span, result_status="error", validation_stage=stage, will_retry=True if will_retry else None, **fields)
     record_error(code, stage=stage, exception=exception, attempt=attempt, will_retry=will_retry, **fields)
 
 

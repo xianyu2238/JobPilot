@@ -12,12 +12,14 @@ button {
     font: inherit;
     color: var(--st-text-color, inherit);
     background: var(--st-background-color, transparent);
-    border: 1px solid var(--st-border-color, #9ca3af);
+    border: 1px solid var(--st-border-color, #d9e5de);
     border-radius: 0.5rem;
     padding: 0.45rem 0.85rem;
     cursor: pointer;
 }
-button:hover { border-color: var(--st-primary-color, #ef4444); }
+button:hover { border-color: var(--st-primary-color, #087654); background: #eff9f3; }
+button:focus-visible { outline: 3px solid #329a78; outline-offset: 2px; }
+button:active { background: #e2f4e9; }
 a { font: inherit; }
 """,
     js=r"""

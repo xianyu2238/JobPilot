@@ -52,7 +52,7 @@ class ShortMemory(BaseModel):
 class JobWork(BaseModel):
     sequence: int
     condition: BossSearchInput | None = None
-    cards: list[JobCard] = Field(default_factory=list, max_length=3)
+    cards: list[JobCard] = Field(default_factory=list)
 
 
 class PlanWork(BaseModel):

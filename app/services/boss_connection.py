@@ -13,8 +13,8 @@ from uuid import uuid4
 from app.core.errors import AppError
 from app.core.telemetry import trace_fields
 from app.services.boss_drission import (
-    CONNECTION_MARKER, LIST_RESPONSE, LIST_WARNING, has_account_menu, lock_profile, open_page, open_search,
-    parse_job_response, profile_path, read_connection, wait_job_packet,
+    CONNECTION_MARKER, LIST_RESPONSE, LIST_WARNING, collect_more, has_account_menu, lock_profile, open_page, open_search,
+    LOGIN_EXPIRED, connection_state, parse_job_response, profile_path, read_connection, require_connection, wait_job_packet,
 )
 from app.services.boss_service import search_url
 from app.schemas.jobs import BossSearchInput, JobCard
@@ -63,14 +63,12 @@ class BossConnections:
         profile = profile_path(settings)
         search_url(query)
         with self._lock:
-            connection = read_connection(profile)
+            connection = require_connection(settings)
             trace_fields(boss_operation_id=connection)
             login = self._logins.get(owner)
             if (login and login.id == connection and login.query == query and login.jobs is not None
                     and time.monotonic() - login.finished_at < 120):
                 return service.result(query, login.jobs, [LIST_WARNING])
-        if not connection:
-            raise AppError(409, "BOSS_CONNECT_REQUIRED", "请先连接 BOSS 直聘，再查询岗位。")
         try:
             return await service.search(query, browser_settings=settings, connection_id=connection)
         except AppError as exc:
@@ -87,16 +85,21 @@ class BossConnections:
 
     def _status(self, owner):
         login = self._logins.get(owner)
-        connected = read_connection(profile_path(self.browser_settings(owner))) is not None
+        connection, expires_at = connection_state(self.browser_settings(owner))
+        connected = connection is not None
         state = login.state if login else "disconnected"
         if state in {"connected", "disconnected"}:
             state = "connected" if connected else "disconnected"
+        code, message = (login.code, login.message) if login else (None, None)
+        if state == "disconnected" and expires_at is not None:
+            code, message = "BOSS_LOGIN_REQUIRED", LOGIN_EXPIRED
         return {
             "connected": connected,
+            "expires_at": expires_at,
             "operation_id": login.id if login else None,
             "state": state,
-            "code": login.code if login else None,
-            "message": login.message if login else None,
+            "code": code,
+            "message": message,
         }
 
     def start(self, owner, query):
@@ -175,6 +178,7 @@ class BossConnections:
                     login.message = "无法保存本机 BOSS 连接，请检查浏览器配置目录。"
                 else:
                     login.state = "connected"
+                    login.code = login.message = None
                     login.jobs = jobs
             login.finished_at = time.monotonic()
 
@@ -202,7 +206,7 @@ class BossConnections:
                 if has_account_menu(page) or (login.confirm.is_set() and any(
                     any(character.isdigit() for character in job.salary) for job in jobs
                 )):
-                    return jobs
+                    return collect_more(page, login.query, jobs, packet.response.body, deadline, login.cancel)
                 raise AppError(409, "BOSS_LOGIN_REQUIRED", "尚未确认 BOSS 登录。请在专用窗口登录，并确认能看到岗位薪资。")
             except AppError as exc:
                 if exc.code not in AUTH_ERRORS | {"BOSS_TIMEOUT"}:

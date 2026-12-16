@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import time as clock
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
@@ -22,6 +23,45 @@ from app.schemas.memory import JobWork, PlanWork, ShortMemory
 from app.services.resume_service import hide_contacts
 
 logger = logging.getLogger("jobpilot.memory")
+OPENING_TITLES = {"新对话", "日常问候", "你好", "您好", "嗨", "早上好", "晚上好", "你能做什么"}
+
+
+def conversation_title(question, details):
+    """Build a short topic from the task and its target without an extra model call."""
+    offer = details.get("interview_offer")
+    search = details.get("job_search_condition") or next(
+        (step["boss_query"] for step in details.get("tool_steps", []) if step.get("boss_query")), None
+    )
+    intents = {item["intent"] for item in details.get("intent_trace", [])}
+    advice = details.get("advice_results") or []
+    if offer:
+        title = f"{offer.get('role') or ''} 模拟面试"
+    elif search:
+        kind = {"internship": "实习", "fulltime": "全职"}.get(search.get("job_type"), "")
+        task = "岗位搜索"
+        if "resume_advice" in intents:
+            task = "简历优化"
+        elif "learning_plan" in intents:
+            task = "学习计划"
+        title = f"{search.get('city', '')} {search.get('keyword', '')} {kind} · {task}"
+    elif advice:
+        task = "简历优化" if advice[0]["kind"] == "resume" else "学习计划"
+        if len(advice) > 1:
+            task = "简历优化与学习计划"
+        title = f"{advice[0]['target']} · {task}"
+    elif "resume_read" in intents:
+        title = "简历梳理 · " + next((word for word in ("项目经历", "实习经历", "技能", "教育背景") if word in question), "个人经历")
+    else:
+        # Older sessions stored the beginning of the first message as their title.
+        title = re.sub(r"^(?:你好|您好|嗨)[，,！!。\s]+(?=.)", "", question.strip())
+        title = re.sub(r"^(?:(?:请问|请|帮我|麻烦你|我想|给我|先|根据我的题库|从我的题库|查一下|搜索|找一下|找(?!回|到))[，, ]*)+", "", title)
+        title = re.split(r"[。！？!?\n；;]|(?:然后|，再)", title, maxsplit=1)[0]
+        if title in OPENING_TITLES:
+            return "日常问候" if title != "新对话" else title
+        if "knowledge" in intents:
+            title = "题库 · " + title
+    title = " ".join(hide_contacts(title).split()).strip(" ，,。")
+    return (title[:25] + "…" if len(title) > 26 else title) or "新对话"
 
 
 def date_range(query, column, since, until):
@@ -62,12 +102,15 @@ class HistoryRepository:
 
     def sessions(self, q="", offset=0, limit=20, since=None, until=None):
         with self.db.transaction() as session:
-            query = select(ChatSession).where(ChatSession.user_id == self.user_id)
+            query = select(ChatSession.id, ChatSession.title, ChatSession.updated_at).where(
+                ChatSession.user_id == self.user_id,
+                select(ChatMessage.id).where(ChatMessage.session_id == ChatSession.id).exists(),
+            )
             query = date_range(query, ChatSession.updated_at, since, until)
             if q:
                 query = query.where(ChatSession.title.contains(q, autoescape=True))
-            rows = session.scalars(query.order_by(ChatSession.updated_at.desc(), ChatSession.id).offset(offset).limit(limit))
-            return [{"id": row.id, "title": row.title, "updated_at": row.updated_at.isoformat()} for row in rows]
+            rows = session.execute(query.order_by(ChatSession.updated_at.desc(), ChatSession.id).offset(offset).limit(limit))
+            return [{"id": row.id, "title": conversation_title(row.title, {}), "updated_at": row.updated_at.isoformat()} for row in rows]
 
     def conversation(self, session_id, offset=0, limit=100):
         with self.db.transaction() as session:
@@ -93,7 +136,9 @@ class HistoryRepository:
                         for source in details["knowledge_sources"]
                     ]
                 result.append({"role": item.role, "content": item.content, **details})
-            return {"id": row.id, "title": row.title, "messages": result}
+            return {"id": row.id, "title": conversation_title(row.title, {}), "messages": result,
+                    "jd_text": row.context[3] if len(row.context or []) >= 5 else "",
+                    "has_earlier": bool(messages and messages[-1].sequence > 1)}
 
     def analyses(self, q="", offset=0, limit=20, since=None, until=None):
         with self.db.transaction() as session:
@@ -268,8 +313,8 @@ class AgentSessions:
                         role="user" if isinstance(message, HumanMessage) else "assistant", content=message.content,
                         details={**message.additional_kwargs, "context_epoch": epoch}))
                 session.add_all(appended)
-                if lease.last == 0:
-                    row.title = messages[-2].content[:100]
+                if new_messages == 2 and (lease.last == 0 or row.title in OPENING_TITLES):
+                    row.title = conversation_title(messages[-2].content, appended[-1].details)
                 if context is not None:
                     row.context = json.loads(json.dumps(context)) + [epoch]
                 state = dict(lease.state) if lease.previous_epoch == epoch else {

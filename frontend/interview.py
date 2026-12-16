@@ -239,19 +239,43 @@ def interview_popup(base, interview_id):
 
 def interview_records(base):
     st.title("面试记录")
-    page = st.number_input("记录页码", min_value=1, step=1, key="interview_records_page")
+    st.caption("继续未完成的面试，或查看已结束的面试报告。")
+    state = st.session_state
+    page = state.get("interview_records_page", 1)
+    size = 20
     try:
-        rows = request(base, "GET", "/api/interviews", params={"limit": 20, "offset": 20 * (page - 1)})
+        with st.spinner("正在加载面试记录…"):
+            rows = request(base, "GET", "/api/interviews", params={"limit": size + 1, "offset": size * (page - 1)})
     except APIError as exc:
         show_error(exc)
+        if st.button("重新加载面试记录"):
+            st.rerun()
+        return
+    if not rows and page == 1:
+        with st.container(key="card_interview_empty", border=True):
+            st.subheader("还没有面试记录", anchor=False)
+            st.caption("在 Agent 助手中描述目标岗位，开始一次模拟面试。")
+            if st.button("前往 Agent 助手", type="primary", icon=":material/forum:", key="interview_to_chat"):
+                state.active_page = "agent"
+                st.rerun()
         return
     if not rows:
-        st.caption("这一页没有面试记录。")
-        return
-    for row in rows:
-        left, right = st.columns([4, 1])
-        left.write(row["role"])
-        left.caption(f'{TYPES[row["interview_type"]]} · {MODES[row["mode"]]} · {STATUSES[row["status"]]}')
-        with right:
-            open_window(row["id"], key="interview_record_" + row["id"],
-                        label="查看报告" if row["status"] == "completed" else "打开面试")
+        state.interview_records_page = page - 1
+        st.rerun()
+    for row in rows[:size]:
+        with st.container(key="card_interview_" + row["id"], border=True):
+            left, right = st.columns([4, 1], vertical_alignment="center")
+            left.text(row["role"])
+            left.caption(f'{TYPES[row["interview_type"]]} · {MODES[row["mode"]]} · {STATUSES[row["status"]]}')
+            with right:
+                open_window(row["id"], key="interview_record_" + row["id"],
+                            label="查看报告" if row["status"] == "completed" else "打开面试")
+    if page > 1 or len(rows) > size:
+        with st.container(horizontal=True, vertical_alignment="center", horizontal_alignment="right"):
+            if st.button("上一页", disabled=page == 1):
+                state.interview_records_page = page - 1
+                st.rerun()
+            st.caption(f"第 {page} 页")
+            if st.button("下一页", disabled=len(rows) <= size):
+                state.interview_records_page = page + 1
+                st.rerun()
