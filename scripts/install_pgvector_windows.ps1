@@ -1,10 +1,13 @@
 param(
-    [string]$PostgresRoot = 'E:\wife\software\Postsql',
+    [string]$PostgresRoot = $env:PGROOT,
     [string]$SourceDirectory = (Join-Path $PSScriptRoot '..\.tools\pgvector-0.8.7'),
     [switch]$CheckOnly
 )
 
 $ErrorActionPreference = 'Stop'
+if ([string]::IsNullOrWhiteSpace($PostgresRoot)) {
+    throw 'Specify the PostgreSQL installation directory with -PostgresRoot or set PGROOT.'
+}
 $pgRoot = (Resolve-Path -LiteralPath $PostgresRoot).ProviderPath
 $sourceRoot = (Resolve-Path -LiteralPath $SourceDirectory).ProviderPath
 foreach ($relative in @('bin\postgres.exe', 'include\server\postgres.h', 'lib\postgres.lib')) {
