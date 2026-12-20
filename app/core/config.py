@@ -52,6 +52,9 @@ class Settings(BaseSettings):
     embedding_send_dimensions: bool = False
     embedding_query_instruction: str = Field(default="", max_length=500)
 
+    reranker_model_directory: str = "data/reranker/bge-reranker-v2-m3"
+    reranker_min_score: float = Field(default=0.1, ge=0, le=1)
+
     llm_base_url: str = ""
     llm_api_key: SecretStr = Field(
         default=SecretStr(""),

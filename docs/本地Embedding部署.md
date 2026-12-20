@@ -16,7 +16,7 @@
 
 ## 启动、停止与下载
 
-在项目根目录执行以下启动命令。脚本自动查找本机 Ollama，也支持显式传入 `-OllamaExecutable`。已运行的项目服务会复用；端口被其他进程占用时停止并提示，不会替换其他服务。
+首次配置和下载模型后，运行根目录的 `启动JobPilot.cmd` 会自动检查本地 Embedding，按需启动项目的 Ollama 服务并验证配置的向量模型，然后启动前后端。单独启动向量服务时，可在项目根目录执行以下命令。脚本自动查找本机 Ollama，也支持显式传入 `-OllamaExecutable`。已运行的项目服务会复用；端口被其他进程占用时停止并提示。
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/start_local_embeddings.ps1
@@ -66,5 +66,21 @@ JOBPILOT_EMBEDDING_QUERY_INSTRUCTION=
 前者只用两条合成文档和一个合成问题验证本地接口，输出维度和相似度排序；不发送PDF、不写数据库。后者检查 pgvector 与配置完整性，不能代替实际模型请求验证。
 
 使用 `OLLAMA_HOST=http://127.0.0.1:11435` 对应的 `ollama ps` 或服务的 `/api/ps` 查看模型/GPU加载情况；首次加载比后续请求慢，模型闲置后可能自动卸载。确认实际 GPU 运行后再记录耗时，不能仅根据安装了显卡推断已使用 GPU。
+
+## 本地 Reranker
+
+知识库问答使用 BGE-reranker-v2-m3 的量化 ONNX 模型对 RRF 融合后的候选片段打分。模型在后端进程中首次检索时加载，使用 CPU 推理。选择最多 3 个达到相关性阈值且所属小节不同的片段，再交由 LLM 生成带引用的回答。
+
+首次安装依赖后，在项目根目录下载模型与 tokenizer，脚本支持断点续传及 SHA256 校验。量化模型及 tokenizer 合计约 588 MB，存放在 Git 忽略的 `data/reranker/bge-reranker-v2-m3/`。
+
+```powershell
+.\.venv\Scripts\python.exe scripts/setup_reranker.py
+# 如需使用本地下载代理
+.\.venv\Scripts\python.exe scripts/setup_reranker.py --proxy http://127.0.0.1:7897
+```
+
+可通过 `JOBPILOT_RERANKER_MODEL_DIRECTORY` 配置模型目录，并通过 `JOBPILOT_RERANKER_MIN_SCORE` 调整归一化相关性分数阈值（默认 0.1）。模型不可用时降级使用 RRF 排序，Trace 的 `knowledge.rerank` 记录重排分数或错误。
+
+参考：[BGE-reranker-v2-m3 模型](https://huggingface.co/BAAI/bge-reranker-v2-m3)、[ONNX 量化版本](https://huggingface.co/onnx-community/bge-reranker-v2-m3-ONNX)。
 
 参考：[BGE-M3 官方模型页](https://ollama.com/library/bge-m3)、[Ollama Windows](https://docs.ollama.com/windows)、[兼容接口说明](https://docs.ollama.com/api/openai-compatibility)。

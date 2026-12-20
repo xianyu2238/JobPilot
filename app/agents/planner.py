@@ -237,7 +237,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         terms = dependencies[0]["resume_terms"]
                         if terms:
                             query += "\n" + "、".join(terms[:6])
-                    coach = InterviewCoachAgent(database, settings, user_id, scope, deadline)
+                    coach = InterviewCoachAgent(database, settings, user_id, scope, deadline, model=analysis_model)
                     result = await coach.retrieve(query)
                 else:
                     name = TOOLS[task.intent]

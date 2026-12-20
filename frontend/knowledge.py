@@ -42,7 +42,7 @@ def render_summary(counts):
 def render_upload(base, max_mb, max_pages, job_topics):
     state = st.session_state
     with st.expander("导入资料", icon=":material/upload_file:"):
-        st.caption(f"可一次选择多份 PDF 或 UTF-8 Markdown（.md），每份最多 {max_mb} MiB。PDF 需有文字层，最多 {max_pages} 页。")
+        st.caption(f"可一次选择多份 PDF 或 UTF-8 Markdown（.md），每份最多 {max_mb} MiB。PDF 最多 {max_pages} 页，图片会使用配置的视觉模型生成描述。")
         topic = st.selectbox(
             "岗位主题", [None, *job_topics], format_func=lambda value: value or "未分类",
             key="kb_upload_topic", help="本次选择的资料均归入同一岗位，可在资料列表中逐份调整。",
@@ -52,20 +52,27 @@ def render_upload(base, max_mb, max_pages, job_topics):
             "选择 PDF 或 Markdown 文件", type=["pdf", "md"], accept_multiple_files=True, key=uploader_key,
             max_upload_size=max_mb,
         )
+        reindex = st.checkbox("重新解析已入库的 PDF", key="kb_reindex_pdf")
         if st.button("开始导入", type="primary", disabled=not files, key="kb_import"):
             progress = st.progress(0, text="正在导入资料…")
             results, failures, added = [], 0, 0
             for index, file in enumerate(files, 1):
                 progress.progress((index - 1) / len(files), text=f"正在处理第 {index} 份，共 {len(files)} 份…")
                 try:
-                    result = api.request(base, "POST", ENDPOINT, data={"topic": topic} if topic else None, files={
+                    data = {"topic": topic} if topic else {}
+                    if reindex and file.name.lower().endswith(".pdf"):
+                        data["reindex"] = "true"
+                    result = api.request(base, "POST", ENDPOINT, data=data or None, files={
                         "file": (file.name, file.getvalue(), file.type or "application/octet-stream"),
                     })
                     if result["status"] == "duplicate":
                         results.append((file.name, "已入库，已跳过"))
                     else:
                         added += 1
-                        results.append((file.name, f"导入成功 · {result['chunk_count']} 个分块"))
+                        info = f"{'重新解析成功' if result['status'] == 'reindexed' else '导入成功'} · {result['chunk_count']} 个分块"
+                        if result.get("image_review_pages"):
+                            info += f" · {len(result['image_review_pages'])} 页图片待复核"
+                        results.append((file.name, info))
                 except api.APIError as exc:
                     failures += 1
                     results.append((file.name, "失败 · " + str(exc)))
@@ -145,7 +152,9 @@ def render_document(base, document_id):
         )
         source = api.request(base, "GET", f"{endpoint}/pages/{number}")
         if source["status"] == "needs_review":
-            st.warning("本页含图，图中内容请打开原始文件核对。")
+            st.warning("本页部分图片内容待复核，请打开原始文件核对。")
+        if any(block.get("method") == "vision" and block.get("content") for block in source.get("visual_blocks", [])):
+            st.caption("提取内容包含视觉模型生成的图片描述，可对照原文件核查。")
         if source["text"]:
             st.text_area("提取原文", source["text"], height=250, disabled=True, key=f"kb_text_{document_id}_{number}")
         else:

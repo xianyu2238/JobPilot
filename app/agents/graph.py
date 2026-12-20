@@ -20,7 +20,7 @@ from app.agents.planner import TOOLS, Task, execute_plan, make_plan
 from app.agents.plan_checkpoint import CANCEL, clarification, resume_request, save_checkpoint
 from app.agents.results import INVALID_TOOL, failure_result, public_tool_step, result_from_message, tool_message
 from app.agents.interview_coach_agent import InterviewCoachAgent, knowledge_query
-from app.agents.interview_entry import interview_offer
+from app.agents.interview_entry import interview_offer, prepare_interview_offer
 from app.agents.state import AgentState
 from app.agents.tools import require_resume
 from app.core.errors import AppError
@@ -301,7 +301,7 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
                 "message": human.content, "last_intent": last_kind, "job_filter_reply": job_filter,
                 "knowledge_scope": body.knowledge_scope, "knowledge_topic": body.knowledge_topic,
             })
-            offer = interview_offer(body, previous_jobs)
+            offer = await prepare_interview_offer(body, previous_jobs, history, previous_advice, store, boss_service, deadline)
             if offer is not None:
                 set_fields(observation, intents="mock_interview", signals="explicit_request")
                 trace_content(observation, output_data={"intent": "mock_interview", "interview_offer": offer})
@@ -356,9 +356,15 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
 
     def setup_interview(state):
         select_route("interview_setup")
+        offer = state["interview_offer"]
+        answer = "可以。请先确认岗位、面试模式和题量。题目准备好后，可以打开独立面试窗口。"
+        if offer.role and offer.jd_text:
+            answer = f"已为你填入「{offer.role}」及岗位 JD。请核对并修改面试设置，准备好题目后进入独立面试窗口。"
+        elif offer.role:
+            answer = f"已为你填入「{offer.role}」。可以补充岗位 JD，并确认面试模式和题量。"
         return {
-            "answer": "可以。请先确认岗位、面试模式和题量。题目准备好后，可以打开独立面试窗口。",
-            "result": {**empty_result, "interview_offer": state["interview_offer"]},
+            "answer": answer,
+            "result": {**empty_result, "interview_offer": offer},
         }
 
     async def plan_turn(state):
@@ -376,8 +382,8 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
         scope = state["scope"]
         query = knowledge_query(human.content, history, scope)
         probe = state["knowledge_route"] == "probe"
-        search_deadline = min(deadline, time.monotonic() + 6) if probe else deadline
-        coach = InterviewCoachAgent(database, settings, user_id, scope, search_deadline, probe=probe)
+        coach = InterviewCoachAgent(database, settings, user_id, scope, deadline,
+                                    model=analysis_model or ModelClient(settings), probe=probe)
         result = await coach.retrieve(query)
         sources = result.data.sources if result.status == "success" else []
         answer = result.data.answer if result.status == "success" else result.message

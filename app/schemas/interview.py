@@ -54,10 +54,16 @@ class ProjectFocus(Schema):
     challenge: str = Field(max_length=800)
 
 
+class TechnicalTopic(Schema):
+    name: str = Field(min_length=1, max_length=100)
+    keywords: list[Point] = Field(min_length=1, max_length=8)
+
+
 class InterviewProfile(Schema):
     projects: list[ProjectFocus] = Field(max_length=8)
     technical_focus: list[Point] = Field(max_length=16)
     role_requirements: list[Point] = Field(max_length=12)
+    retrieval_topics: list[TechnicalTopic] = Field(default_factory=list, max_length=8)
 
 
 class QuestionAnswer(Schema):
@@ -71,6 +77,7 @@ class Question(QuestionAnswer):
     kind: Literal["technical", "project"]
     difficulty: Literal["basic", "medium", "advanced"]
     source_id: str | None = Field(default=None, max_length=64)
+    topic_number: int | None = Field(default=None, ge=1, le=8)
 
 
 QuestionNumber = Annotated[int, Field(ge=1, le=12)]
@@ -78,7 +85,7 @@ RelatedQuestions = Annotated[list[QuestionNumber], Field(min_length=2, max_lengt
 
 
 class QuestionDraft(Schema):
-    questions: list[Question] = Field(min_length=2, max_length=12)
+    questions: list[Question] = Field(min_length=1, max_length=12)
     related_answers: list[RelatedQuestions] = Field(default_factory=list, max_length=6)
 
 
@@ -175,6 +182,7 @@ class InterviewView(InterviewListItem):
     started: bool = False
     current_number: int | None = None
     prompt: str | None = None
+    question_kind: Literal["technical", "project"] | None = None
     followup_index: int = 0
     elapsed_seconds: int = 0
     report: InterviewReportSummary | None = None

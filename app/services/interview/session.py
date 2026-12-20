@@ -9,7 +9,7 @@ from langgraph.types import Command
 
 from app.agents.career_agent import CareerAgent
 from app.agents.interview_coach_agent import InterviewCoachAgent
-from app.agents.interview_graph import active_prompt, elapsed
+from app.agents.interview_graph import active_prompt, elapsed, question_at
 from app.agents.tools import require_resume
 from app.core.errors import AppError
 from app.core.telemetry import observe, record_error
@@ -194,6 +194,7 @@ class Interviews:
             chat_session_id=row.chat_session_id,
             prepared=bool(state.get("questions")), started=bool(state.get("started_at")),
             current_number=state["position"] + 1 if current else None, prompt=current["prompt"] if current else None,
+            question_kind=question_at(state)["kind"] if current else None,
             followup_index=state.get("followup_index", 0) if current else 0,
             elapsed_seconds=elapsed(state, utc_now()), report=summary, feedback=feedback,
             question_review=review,

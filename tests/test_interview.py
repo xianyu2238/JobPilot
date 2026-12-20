@@ -1,19 +1,26 @@
 """Interview workflows through the API and durable LangGraph checkpoints."""
 
+import asyncio
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+from langchain_core.messages import AIMessage, HumanMessage
 import pymupdf
 import pytest
 from sqlalchemy import func, select
 
 from app.core.errors import AppError
+from app.agents.interview_entry import prepare_interview_offer, resolve_interview_offer
 from app.main import create_app
 from app.models.interview import InterviewAnswer, InterviewEvaluation, InterviewQuestion, InterviewSession
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
 from app.models.persistence import User
-from app.services.interview.retrieval import bm25, reciprocal_rank_fusion, retrieve_questions
+from app.schemas.agent import AgentInput
+from app.schemas.jobs import JobSearchResult
+from app.services.interview.retrieval import balance_evidence, bm25, reciprocal_rank_fusion, retrieve_questions
+from test_boss_jobs import sample_jobs
 from test_persistence import account
 
 
@@ -27,17 +34,33 @@ class InterviewModel:
         data = json.loads(payload)
         if schema.__name__ == "InterviewProfile":
             assert "personal_info" not in data["resume"]
+            names = ["混合检索", "数据库", "LangGraph", "并发", "MCP", "记忆机制", "缓存", "评估"]
             body = {"technical_focus": ["RAG", "Python"], "role_requirements": ["向量检索"],
-                    "projects": [{"title": "题库助手", "technologies": ["Python"], "contribution": "实现检索", "challenge": "去重"}]}
+                    "projects": [{"title": "题库助手", "technologies": ["Python"], "contribution": "实现检索", "challenge": "去重"}],
+                    "retrieval_topics": [{"name": name, "keywords": ["Python", "向量检索", name]}
+                                         for name in names[:data["technical_topic_count"]]]}
         elif schema.__name__ == "QuestionDraft":
-            body = {"questions": [
-                {"prompt": "请说明你的题库助手如何实现向量检索和去重。", "kind": "project", "difficulty": "basic",
-                 "reference_answer": "说明索引结构、个人实现和去重规则。", "key_points": ["向量索引"], "rubric": ["说明本人贡献"]},
-                {"prompt": "为什么需要对混合检索结果按相关性重新排序？", "kind": "technical", "difficulty": "medium",
-                 "reference_answer": "融合改善召回，精排更细致地比较问题与候选段落。", "key_points": ["相关度"], "rubric": ["阐明精排目标"]},
-            ]}
-            if data["sources"]:
-                body["questions"][1]["source_id"] = data["sources"][0]["id"]
+            if "topics" in data:
+                body = {"questions": [
+                    {"prompt": f"请解释{topic['name']}的原理与适用场景。",
+                     "kind": "technical", "difficulty": "medium", "topic_number": topic["topic_number"],
+                     "reference_answer": "融合改善召回，精排更细致地比较问题与候选段落。",
+                     "key_points": ["相关度"], "rubric": ["阐明精排目标"],
+                     "source_id": topic["sources"][0]["id"] if topic["sources"] else None}
+                    for topic in data["topics"]
+                ]}
+            else:
+                assert "topics" not in data and "sources" not in data and "resume" in data
+                prompts = ["请说明你的题库助手如何实现向量检索和去重。", "接口层和数据访问层如何划分职责？",
+                           "缓存失效时怎样保证结果一致？", "高并发请求下哪个环节容易产生瓶颈？",
+                           "发生故障时如何恢复已保存的任务？", "你使用了哪些指标验证性能优化？",
+                           "如何构造覆盖边界条件的测试数据？", "对于项目交付你承担了哪些责任？"]
+                body = {"questions": [
+                    {"prompt": prompt, "kind": "project", "difficulty": "basic",
+                     "reference_answer": "说明索引结构、个人实现和去重规则。", "key_points": ["向量索引"],
+                     "rubric": ["说明本人贡献"]}
+                    for prompt in prompts[:data["count"]]
+                ]}
         elif schema.__name__ == "Evaluation":
             self.evaluated.append(data["original_answer"])
             if self.fail_evaluation:
@@ -59,6 +82,8 @@ class InterviewModel:
             assert data["weak_points"] == ["去重边界"]
             body = {"overview": "补充检索测试", "tasks": [{"topic": "父子块去重", "exercise": "构造重复命中",
                                                        "deliverable": "提交回归用例"}]}
+        elif schema.__name__ == "KnowledgeAnswerDraft":
+            body = {"answer": f"{data['sources'][0]['excerpt']}【1】"}
         else:
             raise AssertionError(schema.__name__)
         result = schema.model_validate(body)
@@ -205,7 +230,8 @@ def test_hybrid_ranking_uses_lexical_and_vector_signals():
 def test_interview_keeps_rag_citation_and_unanswered_followup_on_early_finish(persistent_app, monkeypatch):
     citation = {"id": "source_1", "section_id": "source_1", "filename": "混合检索题库.md",
                 "section_path": ["混合检索"], "excerpt": "为什么需要重排序？精排计算匹配度。",
-                "page_start": None, "line_start": 6}
+                "page_start": None, "line_start": 6, "topic_number": 1, "topic_name": "混合检索",
+                "relevance_score": 0.95}
     monkeypatch.setattr("app.agents.interview_graph.retrieve_questions", lambda *_: [citation])
     persistent_app.state.model = InterviewModel()
     with TestClient(persistent_app) as client:
@@ -229,19 +255,79 @@ def test_interview_keeps_rag_citation_and_unanswered_followup_on_early_finish(pe
             assert "混合检索题库.md" in text and followup["prompt"] in text
 
 
+@pytest.mark.parametrize("interview_type,count,technical", [
+    ("technical", 8, 8), ("project", 5, 0), ("mixed", 5, 3),
+])
+def test_interview_type_controls_topics_question_ratio_and_labels(persistent_app, monkeypatch,
+                                                           interview_type, count, technical):
+    requests = []
+
+    def retrieve(database, settings, user_id, topic, queries, deadline):
+        requests.append(queries)
+        return [
+            {"id": f"source_{entry['topic_number']}", "section_id": f"section_{entry['topic_number']}",
+             "filename": "题库.md", "section_path": [entry["name"]], "excerpt": "对应主题的题库依据。",
+             "topic_number": entry["topic_number"], "topic_name": entry["name"], "relevance_score": 0.9}
+            for entry in queries
+        ]
+
+    monkeypatch.setattr("app.agents.interview_graph.retrieve_questions", retrieve)
+    persistent_app.state.model = InterviewModel()
+    with TestClient(persistent_app) as client:
+        account(client)
+        save_resume(client)
+        response = client.post("/api/interviews", json={
+            "role": "AI Agent 开发", "interview_type": interview_type, "question_count": count,
+            "request_id": uuid4().hex,
+        })
+        assert response.status_code == 201, response.text
+        assert response.json()["prepared"]
+        with persistent_app.state.database.transaction() as session:
+            questions = list(session.scalars(select(InterviewQuestion).order_by(InterviewQuestion.position)))
+            assert len(questions) == count
+            basics = [row for row in questions if row.details["kind"] == "technical"]
+            projects = [row for row in questions if row.details["kind"] == "project"]
+            assert len(basics) == technical and len(projects) == count - technical
+            assert {row.details["topic_number"] for row in basics} == set(range(1, technical + 1))
+            assert all(row.source == "RAG" for row in basics)
+            assert all(row.source == "LLM" and row.details["source_id"] is None for row in projects)
+        assert len(requests) == bool(technical)
+        if technical:
+            assert len(requests[0]) == technical
+            assert len({item["query"] for item in requests[0]}) == technical
+        started = action(client, response.json(), "start")
+        assert started["question_kind"] == questions[0].details["kind"]
+
+
+def test_balance_evidence_preserves_less_populated_topics_and_deduplicates():
+    def candidate(identifier, section):
+        return {"id": identifier, "section_id": section}
+
+    shared = candidate("shared", "same_section")
+    result = balance_evidence([
+        [shared, candidate("first", "a"), candidate("extra", "b")],
+        [candidate("other_child", "same_section")],
+        [candidate("third", "c")],
+    ], limit=3)
+    assert [item["id"] for item in result] == ["other_child", "third", "first"]
+
+
 def test_interview_fuses_duplicate_and_complementary_answers_with_sources(persistent_app, monkeypatch):
     citations = [
         {"id": "a", "filename": "资料甲.pdf", "section_path": ["缓存穿透"], "page_start": 2,
-         "excerpt": "缓存空值并设置短 TTL。该场景新增数据时主动删除空值缓存。"},
+         "excerpt": "缓存空值并设置短 TTL。该场景新增数据时主动删除空值缓存。", "topic_number": 1},
         {"id": "b", "filename": "资料乙.pdf", "section_path": ["缓存穿透"], "page_start": 5,
-         "excerpt": "缓存空值；也可以用布隆过滤器。该场景新增数据时保留空值至过期。"},
+         "excerpt": "缓存空值；也可以用布隆过滤器。该场景新增数据时保留空值至过期。", "topic_number": 1},
     ]
     monkeypatch.setattr("app.agents.interview_graph.retrieve_questions", lambda *_: citations)
 
     class FusionModel(InterviewModel):
         def extract(self, schema, instructions, payload, *, validate=None, **kwargs):
             data = json.loads(payload)
-            if schema.__name__ == "QuestionDraft":
+            if schema.__name__ == "InterviewProfile":
+                body = {"technical_focus": ["缓存穿透", "缓存击穿"], "role_requirements": [], "projects": [],
+                        "retrieval_topics": [{"name": name, "keywords": [name]} for name in ("缓存穿透", "缓存击穿")]}
+            elif schema.__name__ == "QuestionDraft":
                 questions = [
                     ("如何处理高并发场景下的缓存穿透？", "缓存空值，设置短 TTL，新增时主动删除。", "a"),
                     ("如何处理高并发场景下的缓存穿透？", "对不存在的键设置短时间的空值缓存。", "a"),
@@ -250,8 +336,9 @@ def test_interview_fuses_duplicate_and_complementary_answers_with_sources(persis
                 ]
                 body = {"related_answers": [[1, 3]], "questions": [
                     {"prompt": prompt, "kind": "technical", "difficulty": "basic", "reference_answer": answer,
-                     "key_points": ["缓存"], "rubric": ["说明方案"], "source_id": source}
-                    for prompt, answer, source in questions
+                     "key_points": ["缓存"], "rubric": ["说明方案"], "source_id": source,
+                     "topic_number": 1 if index < 3 else 2}
+                    for index, (prompt, answer, source) in enumerate(questions)
                 ]}
             elif schema.__name__ == "AnswerFusion":
                 group, = data["groups"]
@@ -286,7 +373,7 @@ def test_interview_fuses_duplicate_and_complementary_answers_with_sources(persis
     with TestClient(persistent_app) as client:
         account(client)
         save_resume(client)
-        created = client.post("/api/interviews", json={"role": "后端开发", "question_count": 2,
+        created = client.post("/api/interviews", json={"role": "后端开发", "question_count": 2, "interview_type": "technical",
                                                        "request_id": uuid4().hex})
         assert created.status_code == 201, created.text
         with persistent_app.state.database.transaction() as sql:
@@ -340,17 +427,61 @@ def test_postgres_hybrid_retrieval_respects_owner_topic_and_rerank(persistent_ap
         def embed_query(self, query, *, deadline):
             return vec(1, 0)
 
-    class Reranker:
-        def extract(self, schema, instructions, payload, *, validate, **kwargs):
-            candidates = json.loads(payload)["candidates"]
-            assert {item["id"] for item in candidates} == {"semantic_only", "keyword_only"}
-            result = schema(ids=["keyword_only", "semantic_only"])
-            validate(result)
-            return result
-
     monkeypatch.setattr("app.services.interview.retrieval.local_embedding_client", lambda _: Embedding())
-    selected = retrieve_questions(database, settings, Reranker(), "alice", "后端", "RAG 向量检索", deadline=None)
+    def score(config, query, passages, **kwargs):
+        assert len(passages) == 2 and query == "RAG 向量检索"
+        return [0.95 if "关键词匹配" in item else 0.8 for item in passages]
+
+    monkeypatch.setattr("app.services.knowledge_search.score_passages", score)
+    selected = retrieve_questions(database, settings, "alice", "后端", [
+        {"topic_number": 1, "name": "RAG", "query": "RAG 向量检索"},
+    ], deadline=None)
     assert [item["id"] for item in selected] == ["keyword_only", "semantic_only"]
+
+
+def test_interview_offer_selects_previous_job_without_guessing_ambiguous_cards():
+    cards = [job.model_dump(mode="json") for job in sample_jobs(3)]
+    history = [AIMessage(content="已找到岗位。", additional_kwargs={"intent_trace": [{"intent": "job_search"}]}),
+               HumanMessage(content="我选第二个岗位，给我学习建议。"),
+               AIMessage(content="已生成学习计划。", additional_kwargs={"intent_trace": [{"intent": "learning_plan"}]})]
+    advice = [{"basis": "job_card", "source_url": cards[1]["source_url"]}]
+    offer, card = resolve_interview_offer(AgentInput(message="根据刚才选择的岗位模拟面试"), cards, history, advice)
+    assert card == cards[1]
+    assert offer.role == cards[1]["title"] and offer.jd_text == cards[1]["job_description"]
+    override, _ = resolve_interview_offer(AgentInput(message="模拟第三个岗位面试"), cards, history, advice)
+    assert override.jd_text == cards[2]["job_description"]
+    remembered, _ = resolve_interview_offer(AgentInput(message="针对这个岗位来一场模拟面试"), cards, history)
+    assert remembered.jd_text == cards[1]["job_description"]
+    multiple, _ = resolve_interview_offer(AgentInput(message="模拟第一个和第二个岗位面试"), cards, history, advice)
+    assert not multiple.role and not multiple.jd_text
+    ambiguous, _ = resolve_interview_offer(AgentInput(message="模拟面试"), cards)
+    assert not ambiguous.role and not ambiguous.jd_text
+    single, _ = resolve_interview_offer(AgentInput(message="模拟面试"), cards[:1])
+    assert single.role == cards[0]["title"] and single.jd_text == cards[0]["job_description"]
+    explicit, _ = resolve_interview_offer(AgentInput(message="模拟 Java 开发工程师面试"), cards[:1])
+    assert explicit.role == "Java 开发工程师" and not explicit.jd_text
+    new_batch, _ = resolve_interview_offer(AgentInput(message="模拟面试"), cards,
+                                           history + [AIMessage(content="新搜索结果", additional_kwargs={"intent_trace": [{"intent": "job_search"}]})], advice)
+    assert not new_batch.role and not new_batch.jd_text
+
+
+def test_interview_offer_reuses_saved_description_or_fetches_old_card():
+    card = sample_jobs(1)[0].model_copy(update={"job_description": None}).model_dump(mode="json")
+    advice = [{"basis": "job_card", "source_url": card["source_url"], "analysis_id": "analysis_1"}]
+    jd = "负责真实 Agent 工作流开发。"
+    store = SimpleNamespace(history=SimpleNamespace(analysis=lambda _: {"source_url": card["source_url"], "description": jd}))
+    offer = asyncio.run(prepare_interview_offer(AgentInput(message="模拟面试"), [card], [], advice, store, None, None))
+    assert offer.jd_text == jd
+
+    async def detail(job, *, deadline):
+        assert job.source_url == card["source_url"]
+        return jd
+
+    offer = asyncio.run(prepare_interview_offer(AgentInput(message="模拟面试"), [card], [], [], None,
+                                               SimpleNamespace(detail=detail), None))
+    assert offer.jd_text == jd
+    summary_only = asyncio.run(prepare_interview_offer(AgentInput(message="模拟面试"), [card], [], [], None, None, None))
+    assert summary_only.role == card["title"] and not summary_only.jd_text
 
 
 def test_chat_launches_interview_window_and_labels_followups(persistent_app, monkeypatch):
@@ -358,7 +489,13 @@ def test_chat_launches_interview_window_and_labels_followups(persistent_app, mon
     import frontend.interview as interview
     from test_frontend import authenticated_page
 
-    persistent_app.state.model = InterviewModel()
+    jobs = sample_jobs(3, internship=True)
+
+    class Boss:
+        async def search(self, query):
+            return JobSearchResult(**query.model_dump(), jobs=jobs)
+
+    persistent_app.state.boss_jobs = Boss()
     with TestClient(persistent_app) as client:
         account(client)
         resume_id, _ = save_resume(client)
@@ -374,17 +511,31 @@ def test_chat_launches_interview_window_and_labels_followups(persistent_app, mon
         page = authenticated_page()
         page.session_state["resume"] = {"resume_id": resume_id, "revision": 1, "parse_status": "structured"}
         page.button(key="nav_agent").click().run()
-        page.chat_input[0].set_value("根据我的简历，模拟一场 AI Agent 开发工程师面试。").run()
+        page.chat_input[0].set_value("先查上海 Python 后端实习，再按第二个岗位制定学习计划").run()
+        assert not page.exception
+        persistent_app.state.model = InterviewModel()
+        page.chat_input[0].set_value("根据刚才选择的岗位模拟面试").run()
         assert any(item.label == "面试记录" for item in page.sidebar.button)
         assert all(item.label != "模拟面试" for item in page.sidebar.button)
         next(item for item in page.button if item.label == "准备模拟面试").click().run()
         assert not page.exception and page.chat_input
-        assert next(item for item in page.text_input if item.label == "目标岗位").value == "AI Agent 开发工程师"
+        assert set(next(item for item in page.selectbox if item.label == "面试类型").options) == {
+            "基础知识", "项目问题", "综合面试",
+        }
+        role = next(item for item in page.text_input if item.label == "目标岗位")
+        jd = next(item for item in page.text_area if item.label == "岗位 JD（可选）")
+        assert role.value == jobs[1].title and jd.value == jobs[1].job_description
+        role.set_value("AI Agent 后端开发实习生")
+        jd.set_value("用户修改后的职位描述：负责 Agent 工作流开发与测试。")
         next(item for item in page.number_input if item.label == "主问题数量").set_value(2)
         opened = []
         monkeypatch.setattr(interview, "open_window", lambda interview_id, **__: opened.append(interview_id))
         next(item for item in page.button if item.label == "准备题目").click().run()
         assert not page.exception and page.chat_input and len(set(opened)) == 1
+        with persistent_app.state.database.transaction() as sql:
+            session = sql.get(InterviewSession, opened[-1])
+            assert session.role == "AI Agent 后端开发实习生"
+            assert session.input_data["jd"] == "用户修改后的职位描述：负责 Agent 工作流开发与测试。"
 
         popup = authenticated_page()
         popup.query_params["interview_window"] = opened[-1]

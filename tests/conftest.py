@@ -84,6 +84,9 @@ def fake_completion(request: httpx.Request) -> httpx.Response:
             result.pop("resume_suggestions")
         if '"title": "ResumeAdviceDraft"' in system:
             result.pop("learning_suggestions")
+    elif '"title": "KnowledgeAnswerDraft"' in system:
+        sources = json.loads(body["messages"][1]["content"])["sources"]
+        result = {"answer": "根据资料，" + "；".join(f"{item['excerpt']}【{item['number']}】" for item in sources)}
     else:
         assert body["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
         result = {"text": TEXT, "warnings": []}

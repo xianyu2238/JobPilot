@@ -9,19 +9,42 @@ from app.schemas.interview import AnswerFusion, InterviewProfile, QuestionDraft
 DIFFICULTY = {"basic": 0, "medium": 1, "advanced": 2}
 
 
-def analyze_resume(model, *, role, jd, resume, deadline):
+def question_counts(interview_type, count):
+    if interview_type == "technical":
+        technical = count
+    elif interview_type == "project":
+        technical = 0
+    else:
+        technical = (count + 1) // 2
+    return technical, count - technical
+
+
+def analyze_resume(model, *, role, jd, resume, technical_count, deadline):
+    def validate(profile):
+        topics = profile.retrieval_topics
+        if len(topics) != technical_count or len({key(topic.name) for topic in topics}) != technical_count:
+            raise ValueError(f"Return exactly {technical_count} distinct technical topics.")
+
     return model.extract(
         InterviewProfile,
         "为模拟面试提炼岗位要求、技术栈和项目经历。区分团队成果与个人贡献，根据简历原文提取项目难点。"
-        "没有明确证据的贡献和难点填写空字符串。JD 缺失时，role_requirements 留空。",
-        json.dumps({"role": role, "jd": jd, "resume": resume}, ensure_ascii=False),
-        deadline=deadline, sensitive=True,
+        "没有明确证据的贡献和难点填写空字符串。JD 缺失时，role_requirements 留空。"
+        f"根据 JD 和简历中的技术关键词规划恰好 {technical_count} 个不同的基础知识检索主题，"
+        "填写 retrieval_topics，每个主题包含一个明确的技术方向和检索关键词，优先覆盖 JD 核心要求，"
+        "同类技术可以拆成不同的原理或机制，但不要虚构候选人经历，也不要生成同义重复主题。"
+        "technical_topic_count 为 0 时返回空 retrieval_topics。",
+        json.dumps({"role": role, "jd": jd, "resume": resume, "technical_topic_count": technical_count},
+                   ensure_ascii=False),
+        deadline=deadline, sensitive=True, validate=validate,
     ).model_dump()
 
 
-def retrieval_query(role, jd, profile):
-    projects = " ".join(" ".join([item["title"], *item["technologies"]]) for item in profile["projects"])
-    return " ".join([role, *profile["technical_focus"], projects, *profile["role_requirements"], jd[:700]])[:2200]
+def retrieval_queries(profile):
+    return [
+        {"topic_number": number, "name": topic["name"],
+         "query": " ".join(dict.fromkeys([topic["name"], *topic["keywords"]]))}
+        for number, topic in enumerate(profile.get("retrieval_topics", []), 1)
+    ]
 
 
 def key(prompt):
@@ -33,8 +56,8 @@ def group_questions(draft, interview_type):
     for group in draft.related_answers:
         if len(set(group)) != len(group) or any(number > len(draft.questions) or number in related for number in group):
             raise ValueError("Related answer groups must contain valid, distinct question numbers.")
-        if len({draft.questions[number - 1].kind for number in group}) != 1:
-            raise ValueError("Only questions of the same type can share an answer.")
+        if len({(draft.questions[number - 1].kind, draft.questions[number - 1].topic_number) for number in group}) != 1:
+            raise ValueError("Only questions of the same type and topic can share an answer.")
         related.update(dict.fromkeys(group, min(group)))
 
     groups = []
@@ -50,6 +73,7 @@ def group_questions(draft, interview_type):
         if group is None:
             group = next((members for members in groups if
                           (first := next(iter(members.values()))).kind == item.kind
+                          and first.topic_number == item.topic_number
                           and SequenceMatcher(None, normalized, key(first.prompt)).ratio() >= 0.86), None)
         if group is None:
             group = {}
@@ -58,7 +82,7 @@ def group_questions(draft, interview_type):
     return groups
 
 
-def select_questions(draft, candidates, count, interview_type):
+def question_candidates(draft, candidates, interview_type):
     unique = []
     for group in group_questions(draft, interview_type):
         question = next(iter(group.values())).model_dump()
@@ -72,23 +96,7 @@ def select_questions(draft, candidates, count, interview_type):
         if len(group) > 1:
             question["citations"] = citations
         unique.append((question, group))
-    chosen = []
-    for predicate in (lambda pair: pair[0]["source"] == "RAG",
-                      lambda pair: pair[0]["kind"] == "project" and pair[0]["source"] == "LLM",
-                      lambda pair: pair[0]["source"] == "LLM"):
-        if len(chosen) == count:
-            break
-        if not any(predicate(item) for item in chosen):
-            candidate = next((item for item in unique if predicate(item)), None)
-            if candidate:
-                chosen.append(candidate)
-    while len(chosen) < count:
-        remaining = [item for item in unique if item not in chosen]
-        if not remaining:
-            break
-        seen_difficulty = {question["difficulty"] for question, _ in chosen}
-        chosen.append(next((pair for pair in remaining if pair[0]["difficulty"] not in seen_difficulty), remaining[0]))
-    return sorted(chosen, key=lambda pair: DIFFICULTY[pair[0]["difficulty"]])
+    return unique
 
 
 def citation_label(source):
@@ -158,29 +166,95 @@ def fuse_answers(model, selected, candidates, deadline):
                         rubric=list(dict.fromkeys(answer.rubric)), answer_conflicts=conflicts)
 
 
-def generate_questions(model, *, role, jd, interview_type, profile, retrieved, count, deadline):
+def generate_technical_questions(model, *, role, jd, profile, retrieved, deadline):
+    topics = retrieval_queries(profile)
     candidates = {item["id"]: item for item in retrieved}
+    sources_by_topic = {
+        topic["topic_number"]: [item for item in retrieved if item["topic_number"] == topic["topic_number"]]
+        for topic in topics
+    }
     selected = []
 
     def validate(draft):
         nonlocal selected
-        if any(item.source_id is not None and item.source_id not in candidates for item in draft.questions):
-            raise ValueError("A cited question must reference a retrieved source.")
-        selected = select_questions(draft, candidates, count, interview_type)
-        if len(selected) != count:
-            raise ValueError("Return enough distinct questions matching the interview type.")
+        for item in draft.questions:
+            if item.kind != "technical" or item.topic_number not in sources_by_topic:
+                raise ValueError("Technical questions must cite a valid planned topic.")
+            if item.source_id is not None and (
+                item.source_id not in candidates or candidates[item.source_id]["topic_number"] != item.topic_number
+            ):
+                raise ValueError("A cited question must reference a retrieved source from its own topic.")
+        unique = question_candidates(draft, candidates, "technical")
+        selected = []
+        for topic in topics:
+            number = topic["topic_number"]
+            matching = [pair for pair in unique if pair[0]["topic_number"] == number]
+            grounded = next((pair for pair in matching if pair[0]["source"] == "RAG"), None)
+            if not matching or (any(source.get("relevance_score") is not None for source in sources_by_topic[number])
+                                and grounded is None):
+                raise ValueError("Return a grounded technical question for each topic with relevant evidence.")
+            selected.append(grounded or matching[0])
+            selected[-1][0]["topic_name"] = topic["name"]
+        if len({key(question["prompt"]) for question, _ in selected}) != len(topics):
+            raise ValueError("Each topic needs a distinct technical question.")
 
     model.extract(
         QuestionDraft,
-        f"生成至少 {count} 道彼此不同的中文面试题，最多 {min(count + 2, 10)} 道。"
-        "从基础到进阶，平衡难度。优先考察技术选型、架构设计、故障处理和工程取舍。混合类型应兼顾技术题和项目题。"
-        "优先出适合目标岗位的题库题，只有问题确实基于该段原文时才填 source_id。"
-        "同时根据简历实际项目生成个性化题，source_id 填 null，询问实现细节、难点和个人贡献，避免假定简历中不存在的事实。"
-        "若候选中有同义题或适合共用一道题的互补答案，用 related_answers 标出每组候选在 questions 中从 1 开始的编号，"
-        "每个编号最多出现一次。只因技术主题相近、但考查目标不同的题不分到一组。"
-        "为每题提供可核对的参考答案、关键知识点和评分标准。项目题参考答案说明优秀回答应包含的证据，避免编造候选人经历。",
-        json.dumps({"role": role, "jd": jd, "type": interview_type, "profile": profile, "sources": retrieved}, ensure_ascii=False),
+        f"为每个检索主题生成一道不同的基础知识面试题，共 {len(topics)} 道主问题。"
+        "所有题目的 kind=technical，topic_number 必须对应输入主题编号。"
+        "有相关题库资料时优先直接基于该主题的资料出题并填写对应 source_id，"
+        "没有相关资料时可以结合该主题的通用技术知识出题，此时 source_id 填 null。"
+        "着重考察概念、原理、机制及技术应用，避免针对候选人项目经历出题，难度从基础到进阶。"
+        f"如同一主题存在同义题或互补答案，可额外生成候选，总共最多 {min(len(topics) + 2, 10)} 道，"
+        "通过 related_answers 标记同一主题内适合合并的候选题编号。"
+        "每题提供可核对的参考答案、关键知识点和评分标准。",
+        json.dumps({"role": role, "jd": jd, "topics": [
+            {**topic, "sources": sources_by_topic[topic["topic_number"]]} for topic in topics
+        ]}, ensure_ascii=False),
         deadline=deadline, validate=validate, max_tokens=10000, generative=True, sensitive=True,
     )
     fuse_answers(model, selected, candidates, deadline)
     return [question for question, _ in selected]
+
+
+def generate_project_questions(model, *, role, jd, resume, profile, count, deadline):
+    selected = []
+
+    def validate(draft):
+        nonlocal selected
+        if any(item.kind != "project" or item.source_id is not None or item.topic_number is not None
+               for item in draft.questions):
+            raise ValueError("Project questions must come from resume experience, without question-bank sources.")
+        unique = question_candidates(draft, {}, "project")
+        if len(unique) < count:
+            raise ValueError("Return enough distinct project questions.")
+        selected = unique[:count]
+
+    model.extract(
+        QuestionDraft,
+        f"根据候选人简历中的项目和经历生成 {count} 道不同的项目面试题，"
+        f"最多生成 {min(count + 2, 10)} 道候选题。所有题目 kind=project，source_id 和 topic_number 均填 null。"
+        "结合目标岗位，深入考察项目实际实现、技术选型、问题解决、难点及个人贡献。"
+        "不同问题应考察不同实现细节；参考答案说明优秀回答应包含的真实证据和评分标准。"
+        "不得假定候选人使用过简历中没有依据的技术，也不得编造项目事实。"
+        "如果项目材料有限，围绕已有经历提问或请候选人解释实际取舍。",
+        json.dumps({"role": role, "jd": jd, "resume": resume, "projects": profile["projects"],
+                    "technical_focus": profile["technical_focus"], "count": count}, ensure_ascii=False),
+        deadline=deadline, validate=validate, max_tokens=10000, generative=True, sensitive=True,
+    )
+    fuse_answers(model, selected, {}, deadline)
+    return [question for question, _ in selected]
+
+
+def generate_questions(model, *, role, jd, interview_type, resume, profile, retrieved, count, deadline):
+    technical, project = question_counts(interview_type, count)
+    questions = []
+    if technical:
+        questions.extend(generate_technical_questions(
+            model, role=role, jd=jd, profile=profile, retrieved=retrieved, deadline=deadline,
+        ))
+    if project:
+        questions.extend(generate_project_questions(
+            model, role=role, jd=jd, resume=resume, profile=profile, count=project, deadline=deadline,
+        ))
+    return sorted(questions, key=lambda question: DIFFICULTY[question["difficulty"]])

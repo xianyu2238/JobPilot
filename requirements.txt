@@ -9,6 +9,7 @@ pillow>=11,<13
 streamlit>=1.66,<2.0
 rapidocr>=3.10,<4.0
 onnxruntime>=1.23,<2.0
+tokenizers>=0.22,<1.0
 langgraph>=1.0,<2.0
 langgraph-checkpoint-postgres>=3.2,<4
 reportlab>=4,<5

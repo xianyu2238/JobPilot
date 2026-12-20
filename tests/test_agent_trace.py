@@ -160,6 +160,7 @@ def test_main_agent_routes_an_explicit_question_bank_request_to_interview_coach(
                                     section_path=["RAG"], page_start=1, page_end=1, excerpt="题库摘录")],
     ))
     application = create_app(settings)
+    application.state.model = InterviewModel()
 
     with TestClient(application) as client:
         response = client.post("/api/agent/chat", json={"message": "从我的题库查一下 RAG"})
@@ -384,14 +385,15 @@ def test_interview_preparation_and_knowledge_content(request, monkeypatch):
         assert result.status_code == 201, result.text
 
     spans = {span.name: span for span in exporter.get_finished_spans()}
-    for name in ("agent.interview_coach_agent", "agent.knowledge", "interview.analyze_resume",
+    for name in ("agent.interview_coach_agent", "agent.knowledge", "knowledge.answer", "interview.analyze_resume",
                  "interview.retrieve_questions", "interview.retrieval", "interview.prepare_questions"):
         assert "langfuse.observation.input" in spans[name].attributes, name
         assert "langfuse.observation.output" in spans[name].attributes, name
     knowledge = json.loads(spans["agent.knowledge"].attributes["langfuse.observation.output"])
     assert knowledge["data"]["sources"][0]["excerpt"] == "题库摘录"
     retrieval = json.loads(spans["interview.retrieve_questions"].attributes["langfuse.observation.input"])
-    assert "Python" in retrieval["query"] and "向量检索" in retrieval["query"]
+    assert len(retrieval["queries"]) == 1
+    assert "Python" in retrieval["queries"][0]["query"] and "向量检索" in retrieval["queries"][0]["query"]
     assert json.loads(spans["interview.retrieval"].attributes["langfuse.observation.output"])["selected"] == []
     questions = json.loads(spans["interview.prepare_questions"].attributes["langfuse.observation.output"])["questions"]
     assert len(questions) == 2 and all(question["reference_answer"] for question in questions)

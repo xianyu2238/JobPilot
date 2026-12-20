@@ -110,6 +110,7 @@ def documents(
 @router.post("/documents")
 def upload_document(
     request: Request, file: UploadFile = File(...), topic: str | None = Form(None, max_length=100),
+    reindex: bool = Form(False),
 ):
     owner = owner_id(request)
     settings = request.app.state.settings
@@ -131,7 +132,7 @@ def upload_document(
     try:
         return import_document(
             request.app.state.database, client, owner, filename, payload, suffix,
-            max_pages=PDF_UPLOAD_MAX_PAGES, topic=topic,
+            max_pages=PDF_UPLOAD_MAX_PAGES, topic=topic, model=request.app.state.model, reindex=reindex,
         )
     except FileDataError:
         raise AppError(422, "KNOWLEDGE_FILE_INVALID", "PDF 文件损坏或无法读取。") from None
@@ -181,6 +182,8 @@ def document_detail(request: Request, document_id: str):
         return {
             **document_summary(row), "embedding_model": row.embedding_model,
             "indexed_chunks": row.parse_info.get("indexed_chunks"), "error": row.error_summary,
+            "image_described_count": row.parse_info.get("image_described_count"),
+            "table_count": row.parse_info.get("table_count"),
             "pages": [{"number": number, "status": status} for number, status in pages],
             "job": {"status": job.status, "progress": job.progress, "error": job.error_summary} if job else None,
         }
@@ -196,7 +199,8 @@ def document_page(request: Request, document_id: str, number: int = PathParam(ge
         ))
         if page is None:
             raise AppError(404, "KNOWLEDGE_PAGE_NOT_FOUND", "找不到这一页。")
-        return {"number": page.page_number, "status": page.status, "text": page.extracted_text}
+        return {"number": page.page_number, "status": page.status, "text": page.extracted_text,
+                "visual_blocks": page.layout.get("visual_blocks", [])}
 
 
 @router.get("/documents/{document_id}/original")

@@ -25,7 +25,8 @@ DIMENSIONS = {
     "clarity": "表达清晰度", "technical_depth": "技术深度", "personal_contribution": "个人贡献",
 }
 MODES = {"simulation": "真实模拟", "practice": "辅导练习"}
-TYPES = {"mixed": "综合", "technical": "技术", "project": "项目"}
+TYPES = {"mixed": "综合面试", "technical": "基础知识", "project": "项目问题"}
+QUESTION_LABELS = {"technical": "基础知识", "project": "项目问题"}
 FOLLOWUPS = {"supplement": "补充追问", "technical_depth": "技术深度追问", "project_experience": "项目经历追问"}
 FONT = "JobPilotCJK"
 _font_lock = Lock()
@@ -121,7 +122,7 @@ def render_report(report, questions, turns):
 
     write("JobPilot 模拟面试报告", title)
     write("面试岗位  " + report["role"])
-    write(f'{TYPES[report["interview_type"]]}面试 · {MODES[report["mode"]]}')
+    write(f'{TYPES[report["interview_type"]]} · {MODES[report["mode"]]}')
     write(f'开始 {display_time(report["started_at"])}    结束 {display_time(report["ended_at"])}（北京时间）')
     minutes, seconds = divmod(report["elapsed_seconds"], 60)
     write(f'有效时长 {minutes} 分 {seconds} 秒 · 共 {report["question_count"]} 题 · 已回答 {report["answered_count"]} 题')
@@ -142,7 +143,7 @@ def render_report(report, questions, turns):
     for turn in turns:
         by_question[turn["position"]].append(turn)
     for position, question in enumerate(questions):
-        write(f'{position + 1}. {question["prompt"]}', heading)
+        write(f'{position + 1}. 【{QUESTION_LABELS[question["kind"]]}】{question["prompt"]}', heading)
         sources = question.get("citations") or ([question["citation"]] if question.get("citation") else [])
         difficulty = {"basic": "基础", "medium": "中等", "advanced": "进阶"}[question["difficulty"]]
         write(f"来源 {question['source']} · 难度 {difficulty}")

@@ -12,7 +12,7 @@ from app.agents.specialist import ToolAgent
 from app.core.errors import AppError
 from app.core.telemetry import observe, set_fields, span_error, trace_content
 from app.schemas.agent_result import KnowledgeSearchResult
-from app.services.knowledge_search import search_knowledge
+from app.services.knowledge_search import answer_knowledge, search_knowledge
 
 
 REQUEST = re.compile(r"我的(?:个人)?(?:知识库|题库)|(?:我)?上传的(?:题库|资料|文件|PDF)|(?:根据|参考|使用|查找|查一下|查|从|在|结合|用)(?:本地|个人)?(?:知识库|题库)|(?:知识库|题库)(?:里|中|内)", re.IGNORECASE)
@@ -42,7 +42,7 @@ def knowledge_query(query, history, scope):
 class InterviewCoachAgent(ToolAgent):
     session_graph = staticmethod(build_interview_graph)
 
-    def __init__(self, database, settings, owner, scope, deadline, *, probe=False):
+    def __init__(self, database, settings, owner, scope, deadline, *, model, probe=False):
         @tool(TOOL_NAME, response_format="content_and_artifact")
         async def search(query: str):
             """在当前用户选定的私人知识库范围内检索可引用的原文。"""
@@ -58,13 +58,13 @@ class InterviewCoachAgent(ToolAgent):
                     result = failure_result(TOOL_NAME, exc.code, exc.message, started=started, http_status=exc.status)
                     trace_content(observation, output_data=result)
                     return tool_response(result)
-                set_fields(observation, retrieval_status=status, result_count=len(sources))
                 if sources:
-                    answer = f"从知识库找到 {len(sources)} 个相关小节，下面按相关度展示摘录和原文位置。"
-                    summary = f"找到 {len(sources)} 个可引用片段"
+                    answer, sources = await run_in_threadpool(answer_knowledge, model, query, sources, deadline)
+                    summary = f"找到 {len(sources)} 个参考来源"
                 else:
                     answer = EMPTY_MESSAGES[status]
                     summary = "未找到相关资料" if status == "no_match" else "所选范围没有可检索的资料"
+                set_fields(observation, retrieval_status=status, result_count=len(sources))
                 data = KnowledgeSearchResult(retrieval_status=status, sources=sources, answer=answer)
                 result = success_result(TOOL_NAME, data, summary, started=started)
                 trace_content(observation, output_data=result)

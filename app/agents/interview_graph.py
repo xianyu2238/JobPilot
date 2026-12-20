@@ -11,7 +11,7 @@ from langgraph.types import interrupt
 from app.core.telemetry import observe, trace_content
 from app.services.interview.evaluation import evaluate_answer
 from app.services.interview.followup import generate_followup
-from app.services.interview.questions import analyze_resume, generate_questions, key, retrieval_query
+from app.services.interview.questions import analyze_resume, generate_questions, key, question_counts, retrieval_queries
 from app.services.interview.report import assemble_report
 from app.services.interview.retrieval import retrieve_questions
 
@@ -129,29 +129,47 @@ def traced(name, node):
 
 def build_interview_graph(checkpointer, database, settings, model, user_id, deadline):
     def analyze(state):
-        trace_content(input_data={"role": state["role"], "jd": state["jd"], "resume": state["resume"]})
-        profile = analyze_resume(model, role=state["role"], jd=state["jd"], resume=state["resume"], deadline=deadline)
+        technical, project = question_counts(state["interview_type"], state["question_count"])
+        trace_content(input_data={"role": state["role"], "jd": state["jd"], "resume": state["resume"],
+                                  "technical_count": technical, "project_count": project})
+        profile = analyze_resume(model, role=state["role"], jd=state["jd"], resume=state["resume"],
+                                 technical_count=technical, deadline=deadline)
         trace_content(output_data={"profile": profile})
         return {"profile": profile}
 
     def retrieve(state):
-        query = retrieval_query(state["role"], state["jd"], state["profile"])
-        trace_content(input_data={"query": query, "topic": state["topic"]})
-        retrieved = retrieve_questions(database, settings, model, user_id, state["topic"], query, deadline)
+        technical, _ = question_counts(state["interview_type"], state["question_count"])
+        profile = state["profile"]
+        if len(profile.get("retrieval_topics", [])) != technical:
+            with observe("interview.replan_topics"):
+                profile = analyze(state)["profile"]
+        queries = retrieval_queries(profile)
+        trace_content(input_data={"queries": queries, "topic": state["topic"]})
+        retrieved = retrieve_questions(database, settings, user_id, state["topic"], queries, deadline) if queries else []
         trace_content(output_data={"retrieved": retrieved})
-        return {"retrieved": retrieved}
+        return {"profile": profile, "retrieved": retrieved}
 
     def prepare_questions(state):
+        technical, _ = question_counts(state["interview_type"], state["question_count"])
+        # Older paused preparations may resume here with the original
+        # ungrouped retrieval result. Replan only before generating questions.
+        if technical and (len(state["profile"].get("retrieval_topics", [])) != technical
+                          or any("topic_number" not in item for item in state["retrieved"])):
+            with observe("interview.retrieve_questions"):
+                refreshed = retrieve(state)
+            state = {**state, **refreshed}
         trace_content(input_data={
             "role": state["role"], "jd": state["jd"], "interview_type": state["interview_type"],
             "profile": state["profile"], "retrieved": state["retrieved"], "count": state["question_count"],
         })
         questions = generate_questions(
             model, role=state["role"], jd=state["jd"], interview_type=state["interview_type"],
-            profile=state["profile"], retrieved=state["retrieved"], count=state["question_count"], deadline=deadline,
+            resume=state["resume"], profile=state["profile"], retrieved=state["retrieved"],
+            count=state["question_count"], deadline=deadline,
         )
         trace_content(output_data={"questions": questions})
-        return {"questions": questions, "position": 0, "followup_index": 0, "turns": []}
+        return {"questions": questions, "position": 0, "followup_index": 0, "turns": [],
+                "profile": state["profile"], "retrieved": state["retrieved"] if technical else []}
 
     def evaluate(state):
         turn = state["turns"][-1]

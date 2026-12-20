@@ -7,9 +7,10 @@ import pytest
 from sqlalchemy import update
 
 from app.agents.intent import IntentRouter
+from app.core.errors import AppError
 from app.models.knowledge import KnowledgeBase, KnowledgeChunk, KnowledgeDocument
 from app.schemas.agent import KnowledgeScope, KnowledgeSource
-from app.services.knowledge_search import search_knowledge
+from app.services.knowledge_search import answer_knowledge, rerank_candidates, search_knowledge
 from test_agent import provider
 from test_auth_frontend import login, new_page
 from test_knowledge_page import add_document
@@ -21,6 +22,50 @@ def sample_source(document_id):
         document_id=document_id, chunk_id="source_chunk", filename="RAG 面试题.pdf",
         section_path=["滑动窗口"], page_start=1, page_end=1, excerpt="Local evidence can be opened.",
     )
+
+
+def test_knowledge_answer_combines_evidence_and_renumbers_citations():
+    sources = [sample_source(f"doc{index}") for index in range(1, 4)]
+
+    class AnswerModel:
+        def extract(self, schema, instructions, payload, *, validate, **kwargs):
+            assert [item["number"] for item in json.loads(payload)["sources"]] == [1, 2, 3]
+            for invalid in ("没有引用", "无效引用【4】"):
+                with pytest.raises(ValueError):
+                    validate(schema(answer=invalid))
+            draft = schema(answer="先保留最近的消息【3】，再结合上下文补全信息【1】。")
+            validate(draft)
+            return draft
+
+    answer, cited = answer_knowledge(AnswerModel(), "如何实现滑动窗口", sources, monotonic() + 10)
+    assert answer == "先保留最近的消息【2】，再结合上下文补全信息【1】。"
+    assert cited == [sources[0], sources[2]]
+
+    class UnavailableModel:
+        def extract(self, *args, **kwargs):
+            raise AppError(502, "LLM_UPSTREAM_ERROR", "synthetic")
+
+    answer, cited = answer_knowledge(UnavailableModel(), "如何实现滑动窗口", sources, monotonic() + 10)
+    assert "暂未能生成完整回答" in answer and cited == sources
+
+
+def test_reranker_uses_relevance_scores_and_filters_unrelated_candidates(settings, monkeypatch):
+    candidates = [
+        {"id": "a", "section_path": ["A"], "excerpt": "first"},
+        {"id": "b", "section_path": ["B"], "excerpt": "second"},
+        {"id": "c", "section_path": ["C"], "excerpt": "third"},
+        {"id": "d", "section_path": ["D"], "excerpt": "fourth"},
+    ]
+
+    def score(config, query, passages, *, deadline):
+        assert query == "question"
+        assert passages == ["A\nfirst", "B\nsecond", "C\nthird", "D\nfourth"]
+        return [0.22, 0.99, 0.04, 0.22]
+
+    monkeypatch.setattr("app.services.knowledge_search.score_passages", score)
+    assert rerank_candidates(settings, "question", candidates, monotonic() + 10) == [
+        {"id": "b", "score": 0.99}, {"id": "a", "score": 0.22}, {"id": "d", "score": 0.22},
+    ]
 
 
 def classify_knowledge(app, question):
@@ -56,6 +101,7 @@ def test_knowledge_turns_keep_citations_and_stay_out_of_online_context(page_back
     result = first.json()
     assert result["tool_steps"][0]["tool"] == "search_knowledge_base"
     assert result["knowledge_sources"][0]["document_id"] == document_id
+    assert result["answer"] == "根据资料，Local evidence can be opened.【1】"
     assert not online_requests
 
     def follow_up(message, **fields):
@@ -105,7 +151,8 @@ def test_agent_ui_selects_scope_and_opens_original_page(page_backend, persistent
     page.selectbox(key="agent_knowledge_topic").select("RAG").run()
     page.chat_input[0].set_value(question).run()
     assert not page.exception
-    assert any("RAG 面试题.pdf" in item.label and "第 1 页" in item.label for item in page.expander)
+    assert any(item.label == "参考来源（1）" for item in page.expander)
+    assert any("【1】RAG 面试题.pdf" in item.value and "第 1 页" in item.value for item in page.caption)
     next(button for button in page.button if button.label == "查看原文第 1 页").click().run()
     assert not page.exception
     assert any(item.value == "A synthetic question." for item in page.text)
@@ -113,7 +160,7 @@ def test_agent_ui_selects_scope_and_opens_original_page(page_backend, persistent
     page.button(key="agent_new_chat").click().run()
     assert not page.chat_message and not page.toggle(key="agent_filter_knowledge").value
     page.button(key="thread_" + session).click().run()
-    assert any("RAG 面试题.pdf" in item.label for item in page.expander)
+    assert any("【1】RAG 面试题.pdf" in item.value for item in page.caption)
     assert not page.exception
     assert page.toggle(key="agent_filter_knowledge").value
     assert page.selectbox(key="agent_knowledge_topic").value == "RAG"
@@ -140,9 +187,13 @@ def test_pgvector_filters_owner_and_topic_and_deduplicates_parent(page_backend, 
             return True
 
         def embed_query(self, query, *, deadline):
+            if query == "keyword-only":
+                return [0.0, 0.0, 0.0, 1.0] + [0.0] * 1020
             return unrelated if query == "unrelated" else vector
 
     monkeypatch.setattr("app.services.knowledge_search.EmbeddingClient", Embedder)
+    monkeypatch.setattr("app.services.knowledge_search.score_passages",
+                        lambda settings, query, passages, **kwargs: [0.9] * len(passages))
     with database.transaction() as session:
         for user_id, filename in ((owner, "owned.pdf"), (other, "other.pdf")):
             base = KnowledgeBase(user_id=user_id, name="Knowledge")
@@ -167,12 +218,28 @@ def test_pgvector_filters_owner_and_topic_and_deduplicates_parent(page_backend, 
                     content=f"Evidence {index}", page_start=index, page_end=index, embedding=vector,
                     chunking_version="test",
                 ))
+            session.add(KnowledgeChunk(
+                document_id=document.id, chunk_index=3, chunk_type="section",
+                content="keyword-only RAG 关键词匹配", page_start=4, page_end=4,
+                embedding=[0.0, 0.0, 1.0] + [0.0] * 1021, chunking_version="test",
+            ))
     deadline = monotonic() + 30
     status, hits = search_knowledge(database, settings, owner, "related", KnowledgeScope(topic="后端开发"), deadline)
     assert status == "matched" and len(hits) == 1 and hits[0].filename == "owned.pdf"
     assert hits[0].parent_excerpt == "Full section" and hits[0].parent_page_end == 3
     assert search_knowledge(database, settings, owner, "related", KnowledgeScope(topic="前端开发"), deadline) == ("empty_scope", [])
     assert search_knowledge(database, settings, owner, "unrelated", KnowledgeScope(), deadline) == ("no_match", [])
+
+    def rerank_keyword(settings, query, passages, **kwargs):
+        assert query == "keyword-only"
+        assert len(passages) == 1 and "keyword-only" in passages[0]
+        return [0.95]
+
+    monkeypatch.setattr("app.services.knowledge_search.score_passages", rerank_keyword)
+    status, hits = search_knowledge(database, settings, owner, "keyword-only", KnowledgeScope(), deadline)
+    assert status == "matched" and len(hits) == 1 and hits[0].page_start == 4
+    assert search_knowledge(database, settings, owner, "keyword-only", KnowledgeScope(), deadline,
+                            probe=True) == ("no_match", [])
 
 
 def test_classified_knowledge_uses_local_evidence(page_backend, persistent_app, monkeypatch):

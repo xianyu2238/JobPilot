@@ -11,7 +11,8 @@ from frontend.api_client import APIError, request
 from frontend.interview_window import close_window, open_window
 
 MODES = {"simulation": "真实模拟面试", "practice": "辅导练习模式"}
-TYPES = {"mixed": "综合面试", "technical": "技术面试", "project": "项目面试"}
+TYPES = {"mixed": "综合面试", "technical": "基础知识", "project": "项目问题"}
+QUESTION_LABELS = {"technical": "基础知识", "project": "项目问题"}
 STATUSES = {"paused": "待开始或已暂停", "in_progress": "进行中", "completed": "已结束"}
 DIMENSIONS = {"correctness": "正确性", "completeness": "完整性", "logic": "逻辑性",
               "clarity": "表达清晰度", "technical_depth": "技术深度", "personal_contribution": "个人贡献"}
@@ -95,14 +96,17 @@ def render_setup(base, draft):
     dirty = state.get("editor_dirty")
     st.subheader("准备新面试")
     with st.form("interview_setup_" + key):
-        role = st.text_input("目标岗位", value=draft.get("role", ""), max_chars=160)
+        role = st.text_input("目标岗位", value=draft.get("role", ""), max_chars=160, key="interview_role_" + key)
         jd = st.text_area("岗位 JD（可选）", value=draft.get("jd_text", ""), max_chars=15000,
-                          help="留空时，系统会按目标岗位和简历出题。")
+                          key="interview_jd_" + key, help="可核对并修改自动填写的岗位描述。留空时按目标岗位和简历出题。")
         one, two, three = st.columns(3)
         with one:
             mode = st.selectbox("面试模式", list(MODES), format_func=MODES.get)
         with two:
-            interview_type = st.selectbox("面试类型", list(TYPES), format_func=TYPES.get)
+            interview_type = st.selectbox(
+                "面试类型", list(TYPES), format_func=TYPES.get,
+                help="基础知识按题目数量分主题检索；项目问题根据简历出题；综合面试约各占一半。",
+            )
         with three:
             count = st.number_input("主问题数量", min_value=2, max_value=8, value=4)
         if not resume.get("resume_id") or dirty:
@@ -114,7 +118,8 @@ def render_setup(base, draft):
         st.warning("请填写目标岗位。")
         return
     try:
-        with st.spinner("正在分析简历、检索题库并准备问题…"):
+        with st.spinner("正在分析简历并准备项目问题…" if interview_type == "project"
+                        else "正在规划技术主题、分主题检索并准备问题…"):
             return request(base, "POST", "/api/interviews", json={
                 "role": role, "jd_text": jd, "mode": mode, "interview_type": interview_type,
                 "question_count": int(count), "request_id": key, "topic": draft.get("topic"),
@@ -197,6 +202,8 @@ def render_session(base, interview_id):
                 act("next")
         elif view["prompt"]:
             st.markdown(f'**第 {view["current_number"]} / {view["question_count"]} 题**')
+            if view.get("question_kind") in QUESTION_LABELS:
+                st.markdown(f'**【{QUESTION_LABELS[view["question_kind"]]}】**')
             if view["followup_index"]:
                 st.markdown(f'**【追问】** 第 {view["followup_index"]} 次')
             st.write(view["prompt"])

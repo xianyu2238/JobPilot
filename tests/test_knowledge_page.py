@@ -232,6 +232,8 @@ def test_markdown_upload_indexes_headings_and_opens_original_lines(page_backend,
 
     monkeypatch.setattr("app.api.knowledge.EmbeddingClient", Embedder)
     monkeypatch.setattr("app.services.knowledge_search.EmbeddingClient", Embedder)
+    monkeypatch.setattr("app.services.knowledge_search.score_passages",
+                        lambda settings, query, passages, **kwargs: [0.9] * len(passages))
     route = "/api/knowledge/documents"
     owner = account(page_backend)["user"]["id"]
     markdown = (
@@ -296,7 +298,8 @@ def test_markdown_upload_indexes_headings_and_opens_original_lines(page_backend,
         page.button(key="nav_agent").click().run()
         page.chat_input[0].set_value("请从我的知识库查找事务隔离").run()
         assert not page.exception
-        assert any("第 3–9 行" in item.label for item in page.expander)
+        assert any("参考来源" in item.label for item in page.expander)
+        assert any("第 3–9 行" in item.value for item in page.caption)
         original = next(button for button in page.button if button.label == "查看 Markdown 原文")
         original.click().run()
         assert not page.exception
@@ -305,3 +308,95 @@ def test_markdown_upload_indexes_headings_and_opens_original_lines(page_backend,
     account(page_backend, number=2)
     assert page_backend.get(detail + "/text").status_code == 404
     assert page_backend.get(detail + "/original").status_code == 404
+
+
+def test_pdf_visual_description_and_structured_table_are_indexed(page_backend, persistent_app, monkeypatch):
+    from io import BytesIO
+    import pymupdf
+    from PIL import Image
+    from sqlalchemy import select
+    from app.core.errors import AppError
+    from app.models.knowledge import KnowledgeChunk
+
+    settings = persistent_app.state.settings
+    monkeypatch.setattr(settings, "embedding_base_url", "http://127.0.0.1:11435/v1")
+    monkeypatch.setattr(settings, "embedding_model", "bge-m3")
+    monkeypatch.setattr(settings, "embedding_dimensions", 1024)
+    embedded = []
+
+    class Embedder:
+        def __init__(self, config):
+            self.settings = config
+
+        def configured(self):
+            return True
+
+        def embed_documents(self, texts):
+            embedded.extend(texts)
+            return [[1.0] + [0.0] * 1023 for _ in texts]
+
+    class Vision:
+        fail = False
+        calls = 0
+
+        def extract(self, schema, instructions, payload, *, images, **kwargs):
+            self.calls += 1
+            assert len(images) == 1 and images[0].startswith(b"\x89PNG")
+            with Image.open(BytesIO(images[0])) as image:
+                assert image.width < 1000 and image.height < 1000
+            if self.fail:
+                raise AppError(502, "LLM_UPSTREAM_ERROR", "synthetic")
+            return schema(kind="figure", title="Retrieval pipeline", content="Query points to vector search, then reranking.")
+
+    vision = Vision()
+    monkeypatch.setattr("app.api.knowledge.EmbeddingClient", Embedder)
+    persistent_app.state.model = vision
+    account(page_backend)
+    photo = BytesIO()
+    Image.new("RGB", (200, 80), "white").save(photo, format="PNG")
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((50, 45), "1. Retrieval", fontname="hebo", fontsize=12)
+        page.insert_text((50, 65), "Search evidence.")
+        page.insert_image(pymupdf.Rect(50, 80, 250, 160), stream=photo.getvalue())
+        for x in (50, 150, 300):
+            page.draw_line((x, 200), (x, 260))
+        for y in (200, 230, 260):
+            page.draw_line((50, y), (300, y))
+        for x, y, text in [(55, 217, "Method"), (155, 217, "Purpose"),
+                           (55, 247, "BM25"), (155, 247, "Keyword search")]:
+            page.insert_text((x, y), text)
+        original = document.tobytes()
+
+    def upload(**data):
+        return page_backend.post("/api/knowledge/documents", data=data,
+                                 files={"file": ("visual.pdf", original, "application/pdf")})
+
+    response = upload()
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["image_described_count"] == 1
+    assert result["table_count"] == 1
+    assert result["image_review_pages"] == []
+    document_id = result["id"]
+    path = f"/api/knowledge/documents/{document_id}/pages/1"
+    page = page_backend.get(path).json()
+    assert page["status"] == "ready"
+    assert "Query points to vector search" in page["text"]
+    assert "|BM25|Keyword search|" in page["text"]
+    assert any(block["method"] == "vision" and block["bbox"] for block in page["visual_blocks"])
+    assert any("Query points to vector search" in text for text in embedded)
+    assert any("|BM25|Keyword search|" in text for text in embedded)
+    with persistent_app.state.database.transaction() as session:
+        chunks = list(session.scalars(select(KnowledgeChunk).where(KnowledgeChunk.document_id == document_id)))
+        figure = next(chunk for chunk in chunks if "Query points to vector search" in chunk.content)
+        assert figure.page_start == 1 and figure.source_regions[0]["bbox"] == [50.0, 80.0, 250.0, 160.0]
+    assert upload().json()["status"] == "duplicate" and vision.calls == 1
+    refreshed = upload(reindex="true")
+    assert refreshed.status_code == 200, refreshed.text
+    assert refreshed.json()["id"] == document_id and refreshed.json()["status"] == "reindexed"
+    vision.fail = True
+    failed = upload(reindex="true")
+    assert failed.status_code == 502
+    assert failed.json()["code"] == "KNOWLEDGE_REINDEX_INCOMPLETE"
+    assert page_backend.get(path).json()["text"] == page["text"]

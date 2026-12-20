@@ -1,4 +1,4 @@
-"""Launch the local FastAPI and Streamlit servers in one console."""
+"""Launch local Embedding, FastAPI and Streamlit from one console."""
 
 import argparse
 import os
@@ -8,13 +8,50 @@ import subprocess
 import sys
 import time
 from urllib.request import ProxyHandler, build_opener
+from urllib.parse import urlsplit
 import webbrowser
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+from app.core.config import Settings
+from app.core.embeddings import EmbeddingClient, is_local_endpoint
+from app.core.errors import AppError
+
 HOST = "127.0.0.1"
 API = f"http://{HOST}:8000"
 UI = f"http://{HOST}:8501"
+
+
+def ensure_local_embeddings(settings):
+    if not is_local_endpoint(settings.embedding_base_url):
+        return
+    client = EmbeddingClient(settings)
+    if not client.configured():
+        print("本地 Embedding 配置尚不完整，跳过自动启动。", flush=True)
+        return
+    endpoint = urlsplit(settings.embedding_base_url)
+    port = endpoint.port or (443 if endpoint.scheme == "https" else 80)
+    print("正在检查本地 Embedding 服务…", flush=True)
+    try:
+        with socket.create_connection((endpoint.hostname, port), timeout=1):
+            pass
+    except OSError:
+        # The managed Ollama startup script listens on an IPv4 loopback port.
+        if endpoint.hostname not in {"localhost", HOST} or endpoint.scheme != "http" or not 1024 <= port <= 65535:
+            raise RuntimeError("本地 Embedding 地址无法连接，且不适用于项目 Ollama 启动脚本。") from None
+        started = subprocess.run([
+            "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File",
+            str(ROOT / "scripts" / "start_local_embeddings.ps1"), "-Port", str(port),
+        ])
+        if started.returncode:
+            raise RuntimeError("本地 Embedding 服务启动失败，请查看上方 Ollama 日志。")
+    try:
+        client.embed_query("JobPilot 本地向量模型启动检查")
+    except AppError as exc:
+        raise RuntimeError(f"本地 Embedding 检查失败：{exc.code}，{exc.message}") from None
+    print(f"本地 Embedding 已就绪：{settings.embedding_model} · {settings.embedding_dimensions} 维", flush=True)
 
 
 def check_processes(servers):
@@ -57,6 +94,7 @@ def main():
     if subprocess.call([sys.executable, "-X", "utf8", "scripts/check_database.py"]):
         return 1
 
+    ensure_local_embeddings(Settings())
     servers = {}
     try:
         print("正在启动 JobPilot…", flush=True)
