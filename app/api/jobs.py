@@ -6,6 +6,7 @@ from fastapi import APIRouter, Request
 
 from app.schemas.business import MatchInput, MatchResponse
 from app.agents.job_search_agent import JobSearchAgent
+from app.agents.results import require_result_data
 from app.schemas.jobs import BossSearchInput, JobSearchResult
 from app.api.context import boss_jobs, boss_owner, store
 from app.core.telemetry import trace_fields
@@ -20,7 +21,7 @@ def match(body: MatchInput, request: Request) -> MatchResponse:
 
 @router.post("/boss/search", response_model=JobSearchResult)
 async def search_boss(body: BossSearchInput, request: Request):
-    result = await JobSearchAgent.search(boss_jobs(request), body)
+    result = require_result_data(await JobSearchAgent.search(boss_jobs(request), body))
     repository = store(request)
     if hasattr(repository, "save_cards"):
         repository.save_cards([item.model_dump(mode="json") for item in result.jobs])

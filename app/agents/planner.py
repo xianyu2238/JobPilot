@@ -2,7 +2,6 @@
 
 import asyncio
 from dataclasses import dataclass, field
-import json
 import logging
 import re
 import time
@@ -13,10 +12,11 @@ from app.agents.career_agent import CareerAgent
 from app.agents.intent import LABELS
 from app.agents.interview_coach_agent import InterviewCoachAgent
 from app.agents.job_search_agent import JobSearchAgent, NUMBER_TEXT, job_arguments, number_value
+from app.agents.results import result_from_message, waiting_for
 from app.core.errors import AppError
 from app.core.telemetry import observe, record_error, set_fields, span_error, state_change, trace_content
 from app.schemas.agent import KnowledgeSource
-from app.schemas.jobs import BOSS_CONTINUABLE_ERRORS, BossSearchInput
+from app.schemas.jobs import BossSearchInput
 
 
 logger = logging.getLogger("jobpilot.planner")
@@ -228,12 +228,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         if terms:
                             query += "\n" + "、".join(terms[:6])
                     coach = InterviewCoachAgent(database, settings, user_id, scope, deadline)
-                    answer, trace, found = await coach.retrieve(query)
-                    if trace[0]["status"] != "success":
-                        raise AppError(422, trace[0]["code"], answer)
-                    sources = found
-                    summary = answer
-                    output = {}
+                    result = await coach.retrieve(query)
                 else:
                     name = TOOLS[task.intent]
                     specialist = owners.get(name)
@@ -243,17 +238,24 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         args = BossSearchInput.model_validate(args).model_dump()
                         new_job_search = True
                     response = await specialist.run({"id": f"planned-{task.id}", "name": name, "args": args})
-                    data = json.loads(response.content)
-                    if response.status != "success" or not data.get("ok"):
-                        raise AppError(422, data.get("code", "TOOL_FAILED"), data.get("message", "工具执行失败。"))
-                    if task.intent == "job_search":
-                        job_cards = response.artifact["jobs"]
+                    result = result_from_message(response, name)
+                summary, code = result.message, result.code
+                if result.status != "success":
+                    status = result.status
+                    task.waiting = result.clarification.waiting_for if result.clarification else ""
+                    if task.waiting == "boss_connection":
+                        task.args = args
+                else:
+                    data = result.data
+                    if task.intent == "knowledge":
+                        sources = data.sources
+                        summary = data.answer
+                        output = {}
+                    elif task.intent == "job_search":
+                        job_cards = [job.model_dump(mode="json") for job in data.jobs]
                         output = {"cards": job_cards, "job_search_condition": args}
-                        summary = f"取得 {len(job_cards)} 条岗位。"
-                        if response.artifact.get("warnings"):
-                            summary += " " + " ".join(response.artifact["warnings"])
                     elif task.intent == "resume_read":
-                        profile = data["data"]
+                        profile = data.model_dump(mode="json", exclude_none=True, exclude={"section", "revision"})
                         labels = {"education": "教育", "experiences": "经历", "projects": "项目", "skills": "技能"}
                         counts = "、".join(f"{labels[key]} {len(value)} 项" for key, value in profile.items())
                         names = [item["name"] for item in profile.get("skills", [])
@@ -264,20 +266,11 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                         if names:
                             summary += " 已记录的技能包括 " + "、".join(names[:6]) + "。"
                     else:
-                        advice = response.artifact
+                        advice = data.model_dump(mode="json")
                         output = {}
-                        if data["resume_suggestions"] or data["learning_suggestions"]:
-                            summary = f"已生成{LABELS[task.intent]}。"
-                        else:
-                            summary = f"本次没有足够依据生成{LABELS[task.intent]}。"
             except AppError as exc:
-                task.waiting = {
-                    "PLAN_JOB_REFERENCE_MISSING": "job_index", "RESUME_REQUIRED": "resume",
-                    "RESUME_NOT_STRUCTURED": "resume", "ADVICE_TARGET_REQUIRED": "target",
-                    "ADVICE_JOB_NOT_FOUND": "previous_job",
-                }.get(exc.code, "")
-                if task.intent == "job_search" and exc.code in BOSS_CONTINUABLE_ERRORS:
-                    task.waiting = "boss_connection"
+                task.waiting = waiting_for(TOOLS[task.intent], exc.code)
+                if task.waiting == "boss_connection":
                     task.args = args
                 status = "needs_input" if task.waiting else "failed"
                 summary, code = exc.message, exc.code

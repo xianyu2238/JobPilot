@@ -3,9 +3,11 @@
 import asyncio
 import json
 import logging
+import time
 
 from langchain_core.tools import tool
 
+from app.agents.results import failure_result, success_result, tool_response
 from app.agents.tools import require_resume
 from app.core.errors import AppError
 from app.core.telemetry import record_error, state_change, trace_content
@@ -43,12 +45,14 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
         return description, "用户提供的岗位描述", "jd", None
 
     async def generate(kind, jd_text="", job_index=None, target_role=""):
+        started = time.monotonic()
+        action = "suggest_resume_changes" if kind == "resume" else "create_learning_plan"
         try:
             body = AdviceInput(jd_text=jd_text, job_index=job_index, target_role=target_role)
             resume = require_resume(store, resume_id, revision)
             description, label, basis, source_url = target(body)
             trace_content(input_data={
-                "tool": "suggest_resume_changes" if kind == "resume" else "create_learning_plan",
+                "tool": action,
                 "arguments": body, "resume_id": resume_id, "resume_revision": resume.revision,
                 "target": label, "basis": basis, "jd_text": hide_contacts(description),
                 "resume": json.loads(hide_contacts(json.dumps(resume.parsed_data.model_dump(mode="json"), ensure_ascii=False))),
@@ -69,21 +73,24 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
                 notes.append("仅按岗位名称生成通用方向建议，不代表某家企业的明确要求。")
             elif basis == "job_card":
                 notes.append("分析依据为已采集的岗位卡片摘要，不代表完整JD。")
-            artifact = AdviceResult(
+            advice = AdviceResult(
                 kind=kind, resume_id=resume_id, resume_revision=resume.revision, target=label, basis=basis,
                 overview=analysis.overview,
                 resume_suggestions=analysis.resume_suggestions if kind == "resume" else [],
                 learning_suggestions=analysis.learning_suggestions if kind == "learning" else [],
                 warnings=notes, source_url=source_url,
                 analysis_id=analysis.analysis_id,
-            ).model_dump(mode="json")
-            return json.dumps({"ok": True, **artifact}, ensure_ascii=False), artifact
+            )
+            advice_label = "简历修改建议" if kind == "resume" else "学习计划"
+            summary = (f"已生成{advice_label} · 已保存版本 r{advice.resume_revision}"
+                       if advice.resume_suggestions or advice.learning_suggestions else f"本次没有足够依据生成{advice_label}。")
+            return tool_response(success_result(action, advice, summary, warnings=notes, started=started))
         except AppError as exc:
-            return json.dumps({"ok": False, "code": exc.code, "message": exc.message}, ensure_ascii=False), None
+            return tool_response(failure_result(action, exc.code, exc.message, started=started, http_status=exc.status))
         except Exception as exc:
             record_error("ADVICE_FAILED", stage="advice_tool", exception=exc, unexpected=True)
             logger.error("advice_tool_failed kind=%s", kind)
-            return json.dumps({"ok": False, "code": "ADVICE_FAILED", "message": "建议生成失败，请核对已保存的个人信息和目标岗位后重试。"}, ensure_ascii=False), None
+            return tool_response(failure_result(action, "ADVICE_FAILED", "建议生成失败，请核对已保存的个人信息和目标岗位后重试。", started=started))
 
     @tool(args_schema=AdviceInput, response_format="content_and_artifact")
     async def suggest_resume_changes(jd_text: str = "", job_index: int | None = None, target_role: str = ""):

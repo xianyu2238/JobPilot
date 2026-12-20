@@ -8,9 +8,11 @@ import httpx
 import pytest
 
 from app.agents.intent import IntentRouter
+from app.agents.results import success_result
 from app.core.config import Settings
 from app.core.llm import ModelClient
 from app.schemas.agent import KnowledgeSource
+from app.schemas.agent_result import KnowledgeSearchResult
 from app.schemas.jobs import JobSearchResult
 from test_advice_tools import advice_model
 from test_agent import add_resume
@@ -92,10 +94,13 @@ def test_independent_search_and_knowledge_steps_run_concurrently(client, applica
         await asyncio.wait_for(search_started.wait(), timeout=3)
         assert "Redis" in query
         knowledge_finished.set()
-        return "取得面试题。", [{"status": "success"}], [KnowledgeSource(
+        source = KnowledgeSource(
             document_id="doc1", chunk_id="chunk1", filename="面试题.pdf",
             section_path=["Redis"], page_start=1, page_end=1, excerpt="Redis 面试题原文",
-        )]
+        )
+        return success_result("search_knowledge_base",
+                              KnowledgeSearchResult(retrieval_status="matched", sources=[source], answer="取得面试题。"),
+                              "取得面试题。")
 
     application.state.boss_jobs = Boss()
     monkeypatch.setattr("app.agents.interview_coach_agent.InterviewCoachAgent.retrieve", retrieve)

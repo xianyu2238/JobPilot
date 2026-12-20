@@ -1,10 +1,13 @@
 """Job Search Agent for search criteria, BOSS results, and existing JD matching."""
 
 import re
+import time
 
+from app.agents.results import failure_result, job_search_result
 from app.agents.specialist import ToolAgent
 from app.agents.tools import make_search_boss_jobs
-from app.core.telemetry import observe, set_fields, trace_content
+from app.core.errors import AppError
+from app.core.telemetry import observe, set_fields, span_error, trace_content
 from app.services.boss_service import CITIES
 from app.services.match_service import MatchService
 
@@ -71,12 +74,20 @@ class JobSearchAgent(ToolAgent):
 
     @staticmethod
     async def search(service, query):
+        started = time.monotonic()
         with observe("agent.job_search_agent", specialist="job_search_agent") as specialist:
             trace_content(specialist, input_data=query)
             with observe("agent.tool.search_boss_jobs", "tool", tool_name="search_boss_jobs") as observation:
                 trace_content(observation, input_data=query)
-                result = await service.search(query)
-                set_fields(observation, tool_status="success", result_count=len(result.jobs), cached=result.cached)
+                try:
+                    data = await service.search(query)
+                    result = job_search_result(data, started=started)
+                    set_fields(observation, tool_status="success", result_count=len(data.jobs), cached=data.cached)
+                except AppError as exc:
+                    result = failure_result("search_boss_jobs", exc.code, exc.message, started=started, http_status=exc.status)
+                    span_error(observation, exc.code)
+                    span_error(specialist, exc.code)
+                    set_fields(observation, tool_status="error")
                 trace_content(observation, output_data=result)
             trace_content(specialist, output_data=result)
         return result

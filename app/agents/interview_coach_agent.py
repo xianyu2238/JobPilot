@@ -1,6 +1,5 @@
 """Interview Coach Agent with the existing local question-bank retrieval."""
 
-import json
 import re
 import time
 
@@ -8,9 +7,11 @@ from langchain_core.tools import tool
 from starlette.concurrency import run_in_threadpool
 
 from app.agents.interview_graph import build_interview_graph
+from app.agents.results import failure_result, result_from_message, success_result, tool_response
 from app.agents.specialist import ToolAgent
 from app.core.errors import AppError
 from app.core.telemetry import observe, set_fields, span_error, trace_content
+from app.schemas.agent_result import KnowledgeSearchResult
 from app.services.knowledge_search import search_knowledge
 
 
@@ -45,6 +46,7 @@ class InterviewCoachAgent(ToolAgent):
         @tool(TOOL_NAME, response_format="content_and_artifact")
         async def search(query: str):
             """在当前用户选定的私人知识库范围内检索可引用的原文。"""
+            started = time.monotonic()
             with observe("agent.knowledge", "retriever", probe=probe, topic_selected=scope.topic is not None) as observation:
                 trace_content(observation, input_data={"query": query, "scope": scope, "probe": probe})
                 try:
@@ -53,29 +55,23 @@ class InterviewCoachAgent(ToolAgent):
                     )
                 except AppError as exc:
                     span_error(observation, exc.code)
-                    trace_content(observation, output_data={"code": exc.code, "message": exc.message, "sources": []})
-                    return json.dumps({"code": exc.code, "message": exc.message}, ensure_ascii=False), []
+                    result = failure_result(TOOL_NAME, exc.code, exc.message, started=started, http_status=exc.status)
+                    trace_content(observation, output_data=result)
+                    return tool_response(result)
                 set_fields(observation, retrieval_status=status, result_count=len(sources))
-                trace_content(observation, output_data={"status": status, "sources": sources})
-                return status, sources
+                if sources:
+                    answer = f"从知识库找到 {len(sources)} 个相关小节，下面按相关度展示摘录和原文位置。"
+                    summary = f"找到 {len(sources)} 个可引用片段"
+                else:
+                    answer = EMPTY_MESSAGES[status]
+                    summary = "未找到相关资料" if status == "no_match" else "所选范围没有可检索的资料"
+                data = KnowledgeSearchResult(retrieval_status=status, sources=sources, answer=answer)
+                result = success_result(TOOL_NAME, data, summary, started=started)
+                trace_content(observation, output_data=result)
+                return tool_response(result)
 
         super().__init__("interview_coach_agent", [search])
 
     async def retrieve(self, query):
-        started = time.monotonic()
         output = await self.run({"name": TOOL_NAME, "id": "local-knowledge-search", "args": {"query": query}})
-        sources = output.artifact or []
-        code, status = None, "success"
-        if sources:
-            answer = f"从知识库找到 {len(sources)} 个相关小节，下面按相关度展示摘录和原文位置。"
-            summary = f"找到 {len(sources)} 个可引用片段"
-        elif output.content in EMPTY_MESSAGES:
-            answer = EMPTY_MESSAGES[output.content]
-            summary = "未找到相关资料" if output.content == "no_match" else "所选范围没有可检索的资料"
-        else:
-            error = json.loads(output.content)
-            answer = summary = error["message"]
-            code, status = error["code"], "error"
-        step = {"tool": TOOL_NAME, "status": status, "summary": summary, "code": code,
-                "duration_ms": max(0, round((time.monotonic() - started) * 1000))}
-        return answer, [step], sources
+        return result_from_message(output)

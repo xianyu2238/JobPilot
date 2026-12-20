@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.agents.graph import PROFILE_TOOLS, chat
 from app.agents.job_search_agent import JobSearchAgent
+from app.agents.results import public_tool_step, require_result_data
 from app.agents.plan_checkpoint import clarification, continue_after_search, pending_search
 from app.agents.tools import require_resume
 from app.schemas.agent import AgentInput, AgentResponse
@@ -91,14 +92,11 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
         started = time.monotonic()
         deadline = started + app.settings.agent_timeout_seconds
         async with asyncio.timeout(app.settings.agent_timeout_seconds):
-            result = await JobSearchAgent.search(boss_jobs(request), body)
+            agent_result = await JobSearchAgent.search(boss_jobs(request), body)
+            result = require_result_data(agent_result)
         cards = [job.model_dump(mode="json") for job in result.jobs]
         answer = f"已取得 {len(cards)} 条符合条件的 BOSS 岗位。" if cards else "这次没有找到符合原条件的 BOSS 岗位。"
-        steps = [{
-            "tool": "search_boss_jobs", "status": "success",
-            "summary": " ".join(result.warnings) or answer,
-            "duration_ms": round((time.monotonic() - started) * 1000),
-        }]
+        steps = [public_tool_step(agent_result, summary=" ".join(result.warnings) or answer)]
         reference = trace_reference()
         recovered = {**metadata, "tool_steps": steps, "job_cards": cards, "boss_continuation": query,
                      "resume_backed": False, "context_reset": False, **reference}

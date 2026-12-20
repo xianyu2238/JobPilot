@@ -18,6 +18,7 @@ from app.agents.prompts import SYSTEM_PROMPT
 from app.agents.intent import IntentMatch, IntentRouter, LABELS
 from app.agents.planner import TOOLS, Task, execute_plan, make_plan
 from app.agents.plan_checkpoint import CANCEL, clarification, resume_request, save_checkpoint
+from app.agents.results import INVALID_TOOL, failure_result, public_tool_step, result_from_message, tool_message
 from app.agents.interview_coach_agent import InterviewCoachAgent, knowledge_query
 from app.agents.interview_entry import interview_offer
 from app.agents.state import AgentState
@@ -29,11 +30,10 @@ from app.core.telemetry import (
 )
 from app.schemas.agent import AgentResponse, KnowledgeScope, KnowledgeSource
 from app.schemas.interview import InterviewOffer
-from app.schemas.jobs import BOSS_CONTINUABLE_ERRORS, BossSearchInput, JobSearchResult
+from app.schemas.jobs import BOSS_CONTINUABLE_ERRORS, BossSearchInput
 from app.services.resume_service import hide_contacts
 from app.services.boss_service import CITIES
 from app.core.llm import ModelClient
-from app.schemas.advice import AdviceResult
 from app.repositories.long_memory import LongMemory
 from app.services.context_memory import session_facts
 
@@ -41,7 +41,6 @@ logger = logging.getLogger("jobpilot.agent")
 PROFILE_TOOLS = {"read_resume", "suggest_resume_changes", "create_learning_plan"}
 BOSS_CONNECTION_PROMPT = re.compile(r"(?:请(?:先|重新)?|需要(?:先|重新)?)[^。！？\n]{0,12}(?:连接|登录)[\s「“]*BOSS", re.I)
 BOSS_AUTH_CODES = {"BOSS_CONNECT_REQUIRED", "BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED"}
-INVALID_TOOL = "工具名称或参数无效，请使用已提供的工具及约定参数。"
 RECALL = re.compile(r"^(?:请|帮我|给我|我想)*\s*(?:回顾|找回|查询|看看|查看|总结).{0,28}(?:上次|以前|之前|历史|过去|以往|历次).{0,50}(?:面试|任务|岗位|简历分析|复盘)", re.S)
 REMEMBER = re.compile(r"^(?:请\s*)?(?:长期记住|保存求职偏好)[：:\s]*(.*)$", re.S)
 
@@ -52,20 +51,14 @@ async def observe_tool_call(request, execute):
         trace_content(observation, input_data={"tool": name, "arguments": request.tool_call["args"]})
         message = await execute(request)
         if observation.is_recording() and isinstance(message, ToolMessage):
-            try:
-                result = json.loads(message.content)
-            except (ValueError, TypeError):
-                result = None
-            trace_content(observation, output_data={"status": message.status,
-                          "content": result if result is not None else message.content, "artifact": message.artifact})
-            ok = message.status != "error" and isinstance(result, dict) and result.get("ok") is True
-            set_fields(observation, tool_status="success" if ok else "error")
-            if not ok:
-                code = result.get("code", "TOOL_INVALID") if isinstance(result, dict) else "TOOL_INVALID"
-                span_error(observation, code)
-                record_error(code, stage="tool_execution", tool_name=name)
+            result = result_from_message(message, request.tool_call["name"])
+            trace_content(observation, output_data=result)
+            set_fields(observation, tool_status="success" if result.status == "success" else "error")
+            if result.status != "success":
+                span_error(observation, result.code)
+                record_error(result.code, stage="tool_execution", tool_name=name)
             elif name == "search_boss_jobs":
-                set_fields(observation, result_count=len(result["jobs"]), cached=result["cached"])
+                set_fields(observation, result_count=len(result.data.jobs), cached=result.data.cached)
         return message
 
 
@@ -153,7 +146,7 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
     async def delegate(call):
         specialist = owners.get(call["name"])
         if specialist is None:
-            return ToolMessage(content=INVALID_TOOL, name=call["name"], tool_call_id=call["id"], status="error")
+            return tool_message(failure_result(call["name"], "TOOL_INVALID", INVALID_TOOL), call["id"])
         return await specialist.run(call)
 
     async def dispatch_specialists(state):
@@ -178,8 +171,7 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
             if "limit" in requested:
                 args["limit"] = requested["limit"]
         if len(searches) > 1 or searches and state["job_search_performed"]:
-            error = json.dumps({"ok": False, "code": "BOSS_SEARCH_LIMIT", "message": "每轮最多查询一组岗位；如需其他条件，请另发一条消息。"}, ensure_ascii=False)
-            messages = [ToolMessage(content=error, name=call["name"], tool_call_id=call["id"], status="error") for call in calls]
+            messages = [tool_message(failure_result(call["name"], "BOSS_SEARCH_LIMIT", "每轮最多查询一组岗位；如需其他条件，请另发一条消息。"), call["id"]) for call in calls]
         else:
             messages = await asyncio.gather(*(delegate(call) for call in calls))
         steps, stop = list(state["tool_steps"]), ""
@@ -188,54 +180,32 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
         advice_results = list(state["advice_results"])
         for message in messages:
             boss_query = None
-            try:
-                result = json.loads(message.content)
-                ok = message.status != "error" and result.get("ok") is True
-            except (ValueError, TypeError, AttributeError):
-                result, ok = {}, False
+            result = result_from_message(message)
+            ok = result.status == "success"
             if message.name == "search_boss_jobs":
                 searched = True
                 if ok:
                     # Only the tool artifact can populate UI cards; never parse model prose.
-                    artifact = JobSearchResult.model_validate(message.artifact)
-                    cards = [job.model_dump(mode="json") for job in artifact.jobs]
+                    cards = [job.model_dump(mode="json") for job in result.data.jobs]
                     jobs_context["cards"] = cards
-                    summary = f"取得 {len(cards)} 条岗位" + (" · 缓存结果" if artifact.cached else "")
-                    if artifact.warnings:
-                        summary += "；" + "；".join(artifact.warnings)
+                    search_condition = {field: getattr(result.data, field) for field in BossSearchInput.model_fields}
                 else:
-                    if result.get("code") != "BOSS_SEARCH_LIMIT":
+                    if result.code != "BOSS_SEARCH_LIMIT":
                         cards = []
                         jobs_context["cards"] = []
-                    summary = result.get("message", "招聘搜索工具执行失败。")
-                    if result.get("code") in BOSS_CONTINUABLE_ERRORS:
+                    if result.code in BOSS_CONTINUABLE_ERRORS:
                         boss_query = next((call["args"] for call in searches if call["id"] == message.tool_call_id), None)
                         if boss_query is not None:
                             boss_query = BossSearchInput.model_validate(boss_query).model_dump()
-            elif message.name in {"suggest_resume_changes", "create_learning_plan"}:
-                if ok:
-                    artifact = AdviceResult.model_validate(message.artifact)
-                    advice_results = [item for item in advice_results if item["kind"] != artifact.kind]
-                    advice_results.append(artifact.model_dump(mode="json"))
-                    label = "简历修改建议" if artifact.kind == "resume" else "学习计划"
-                    if artifact.resume_suggestions or artifact.learning_suggestions:
-                        summary = f"已生成{label} · 已保存版本 r{artifact.resume_revision}"
-                    else:
-                        summary = f"本次没有足够依据生成{label}。"
-                else:
-                    summary = result.get("message", "建议工具执行失败。")
-            else:
-                summary = ("已读取已保存个人信息 · 版本 " + str(result["revision"]) + " · " + result["section"]) if ok else result.get("message", "工具名称或参数无效，请调整问题后重试。")
-            steps.append({"tool": message.name or "unknown", "status": "success" if ok else "error",
-                          "summary": summary, "code": None if ok else result.get("code", "TOOL_INVALID"),
-                          "duration_ms": max(0, round((time.monotonic() - started) * 1000))})
+            elif message.name in {"suggest_resume_changes", "create_learning_plan"} and ok:
+                advice_results = [item for item in advice_results if item["kind"] != result.data.kind]
+                advice_results.append(result.data.model_dump(mode="json"))
+            steps.append(public_tool_step(result))
             if boss_query is not None:
                 steps[-1]["boss_query"] = boss_query
-            if message.name == "search_boss_jobs" and ok:
-                search_condition = {field: getattr(artifact, field) for field in BossSearchInput.model_fields}
             logger.info("agent_tool tool=%s status=%s duration_ms=%s", message.name if message.name in PROFILE_TOOLS | {"search_boss_jobs"} else "unknown", steps[-1]["status"], steps[-1]["duration_ms"])
             if not ok:
-                stop = summary
+                stop = result.message
         state_change("tool_results", tool_calls_before=state["tool_call_count"],
                      tool_calls_after=state["tool_call_count"] + len(messages),
                      job_count_before=len(state["job_cards"]), job_count_after=len(cards),
@@ -405,12 +375,14 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
         probe = state["knowledge_route"] == "probe"
         search_deadline = min(deadline, time.monotonic() + 6) if probe else deadline
         coach = InterviewCoachAgent(database, settings, user_id, scope, search_deadline, probe=probe)
-        answer, steps, sources = await coach.retrieve(query)
+        result = await coach.retrieve(query)
+        sources = result.data.sources if result.status == "success" else []
+        answer = result.data.answer if result.status == "success" else result.message
         if probe and not sources:
             return {"used_knowledge": False}
         select_route("knowledge")
         return {"answer": answer, "sources": sources, "used_knowledge": True,
-                "result": {**empty_result, "tool_steps": steps}}
+                "result": {**empty_result, "tool_steps": [public_tool_step(result)]}}
 
     async def converse(state):
         select_route("agent")

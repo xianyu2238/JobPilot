@@ -346,13 +346,17 @@ def test_plan_and_specialist_content_records_actual_dependencies(request, monkey
     assert json.loads(steps["2"].attributes["langfuse.observation.output"])["progress"]["status"] == "completed"
     jobs = next(span for span in spans if span.name == "agent.job_search_agent")
     assert json.loads(jobs.attributes["langfuse.observation.input"])["arguments"]["city"] == "上海"
-    assert len(json.loads(jobs.attributes["langfuse.observation.output"])["artifact"]["jobs"]) == 3
+    job_output = json.loads(jobs.attributes["langfuse.observation.output"])
+    assert job_output["status"] == "success" and job_output["action"] == "search_boss_jobs"
+    assert len(job_output["data"]["jobs"]) == 3
     career = next(span for span in spans if span.name == "agent.career_agent")
     career_input = json.loads(career.attributes["langfuse.observation.input"])
     assert career_input["resume_id"] == resume_id
     assert response.json()["job_cards"][1]["company"] in career_input["jd_text"]
     assert career_input["resume"]["projects"][0]["title"] == "题库助手"
-    assert json.loads(career.attributes["langfuse.observation.output"])["artifact"]["target"] == response.json()["advice_results"][0]["target"]
+    career_output = json.loads(career.attributes["langfuse.observation.output"])
+    assert career_output["status"] == "success" and career_output["action"] == "suggest_resume_changes"
+    assert career_output["data"]["target"] == response.json()["advice_results"][0]["target"]
 
 
 def test_interview_preparation_and_knowledge_content(request, monkeypatch):
@@ -385,7 +389,7 @@ def test_interview_preparation_and_knowledge_content(request, monkeypatch):
         assert "langfuse.observation.input" in spans[name].attributes, name
         assert "langfuse.observation.output" in spans[name].attributes, name
     knowledge = json.loads(spans["agent.knowledge"].attributes["langfuse.observation.output"])
-    assert knowledge["sources"][0]["excerpt"] == "题库摘录"
+    assert knowledge["data"]["sources"][0]["excerpt"] == "题库摘录"
     retrieval = json.loads(spans["interview.retrieve_questions"].attributes["langfuse.observation.input"])
     assert "Python" in retrieval["query"] and "向量检索" in retrieval["query"]
     assert json.loads(spans["interview.retrieval"].attributes["langfuse.observation.output"])["selected"] == []
