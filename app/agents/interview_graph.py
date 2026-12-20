@@ -8,7 +8,7 @@ from uuid import uuid4
 from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 
-from app.core.telemetry import observe
+from app.core.telemetry import observe, trace_content
 from app.services.interview.evaluation import evaluate_answer
 from app.services.interview.followup import generate_followup
 from app.services.interview.questions import analyze_resume, generate_questions, key, retrieval_query
@@ -129,17 +129,28 @@ def traced(name, node):
 
 def build_interview_graph(checkpointer, database, settings, model, user_id, deadline):
     def analyze(state):
-        return {"profile": analyze_resume(model, role=state["role"], jd=state["jd"], resume=state["resume"], deadline=deadline)}
+        trace_content(input_data={"role": state["role"], "jd": state["jd"], "resume": state["resume"]})
+        profile = analyze_resume(model, role=state["role"], jd=state["jd"], resume=state["resume"], deadline=deadline)
+        trace_content(output_data={"profile": profile})
+        return {"profile": profile}
 
     def retrieve(state):
         query = retrieval_query(state["role"], state["jd"], state["profile"])
-        return {"retrieved": retrieve_questions(database, settings, model, user_id, state["topic"], query, deadline)}
+        trace_content(input_data={"query": query, "topic": state["topic"]})
+        retrieved = retrieve_questions(database, settings, model, user_id, state["topic"], query, deadline)
+        trace_content(output_data={"retrieved": retrieved})
+        return {"retrieved": retrieved}
 
     def prepare_questions(state):
+        trace_content(input_data={
+            "role": state["role"], "jd": state["jd"], "interview_type": state["interview_type"],
+            "profile": state["profile"], "retrieved": state["retrieved"], "count": state["question_count"],
+        })
         questions = generate_questions(
             model, role=state["role"], jd=state["jd"], interview_type=state["interview_type"],
             profile=state["profile"], retrieved=state["retrieved"], count=state["question_count"], deadline=deadline,
         )
+        trace_content(output_data={"questions": questions})
         return {"questions": questions, "position": 0, "followup_index": 0, "turns": []}
 
     def evaluate(state):

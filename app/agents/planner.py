@@ -14,7 +14,7 @@ from app.agents.intent import LABELS
 from app.agents.interview_coach_agent import InterviewCoachAgent
 from app.agents.job_search_agent import JobSearchAgent, NUMBER_TEXT, job_arguments, number_value
 from app.core.errors import AppError
-from app.core.telemetry import observe, record_error, set_fields, span_error, state_change
+from app.core.telemetry import observe, record_error, set_fields, span_error, state_change, trace_content
 from app.schemas.agent import KnowledgeSource
 from app.schemas.jobs import BOSS_CONTINUABLE_ERRORS, BossSearchInput
 
@@ -162,7 +162,9 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
         advice_count_before = advice_count
         with observe("agent.plan.step", step_id=task.id, intent=task.intent,
                      tool_name=TOOLS[task.intent]) as observation:
+            trace_content(observation, input_data={"task": task, "dependencies": dependencies})
             result = await run_step(task, dependencies)
+            trace_content(observation, output_data=result)
             job_count_after = job_count_before
             if task.intent == "job_search" and result.output is not None:
                 jobs_context["cards"] = result.output["cards"]

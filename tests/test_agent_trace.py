@@ -22,6 +22,7 @@ from app.services.boss_drission import parse_job_response
 from app.services.boss_service import BossJobService
 from test_agent import add_resume
 from test_boss_jobs import sample_jobs
+from test_interview import InterviewModel, save_resume
 from test_persistence import account
 
 
@@ -32,6 +33,35 @@ def test_llm_content_hides_credentials_without_changing_message_structure(settin
     messages = [{"role": "user", "content": "中文 Bearer sample-token fake-test-key sk-example1234"}]
     result = json.loads(llm_content_json(messages, settings))
     assert result == [{"role": "user", "content": "中文 [redacted] [redacted] [redacted]"}]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_chat_root_records_request_and_response_only_when_enabled(request, monkeypatch, enabled):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    app = request.getfixturevalue("persistent_app")
+    app.state.settings.environment = "development"
+    app.state.settings.langfuse_base_url = "http://localhost:3000"
+    app.state.settings.langfuse_capture_llm_content = enabled
+
+    class Model:
+        async def chat(self, *_):
+            return AIMessage(content="你好")
+
+    app.state.agent_model = Model()
+    with TestClient(app) as client:
+        account(client)
+        response = client.post("/api/agent/chat", json={"message": "你好"})
+        assert response.status_code == 200, response.text
+    span = next(item for item in exporter.get_finished_spans() if item.name == "agent.chat")
+    if enabled:
+        assert json.loads(span.attributes["langfuse.observation.input"])["message"] == "你好"
+        assert json.loads(span.attributes["langfuse.observation.output"])["answer"] == response.json()["answer"]
+    else:
+        assert "langfuse.observation.input" not in span.attributes
+        assert "langfuse.observation.output" not in span.attributes
 
 
 @pytest.mark.parametrize("environment", ["development", "production"])
@@ -279,6 +309,88 @@ def test_trace_records_model_retry_and_skipped_reference(settings, monkeypatch):
     assert final.attributes[PREFIX + "outcome"] == "recovered"
     assert all("Sensitive model output" not in span.to_json()
                and "before retry" not in span.to_json() for span in spans)
+
+
+def test_plan_and_specialist_content_records_actual_dependencies(request, monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    app = request.getfixturevalue("persistent_app")
+    app.state.settings.environment = "development"
+    app.state.settings.langfuse_base_url = "http://localhost:3000"
+    app.state.settings.langfuse_capture_llm_content = True
+
+    class Boss:
+        async def search(self, query):
+            return JobSearchResult(**query.model_dump(), jobs=sample_jobs(3, internship=True))
+
+    app.state.boss_jobs = Boss()
+    with TestClient(app) as client:
+        account(client)
+        resume_id, revision = save_resume(client)
+        response = client.post("/api/agent/chat", json={
+            "message": "先查上海 Python 后端实习，再按第二个岗位给我简历修改建议",
+            "resume_id": resume_id, "resume_revision": revision,
+        })
+        assert response.status_code == 200, response.text
+        assert len(response.json()["advice_results"]) == 1
+
+    spans = exporter.get_finished_spans()
+    intent = next(span for span in spans if span.name == "agent.intent")
+    assert [item["intent"] for item in json.loads(intent.attributes["langfuse.observation.output"])["matches"]] == [
+        "job_search", "resume_advice",
+    ]
+    steps = {span.attributes[PREFIX + "step_id"]: span for span in spans if span.name == "agent.plan.step"}
+    assert len(json.loads(steps["2"].attributes["langfuse.observation.input"])["dependencies"][0]["cards"]) == 3
+    assert json.loads(steps["2"].attributes["langfuse.observation.output"])["progress"]["status"] == "completed"
+    jobs = next(span for span in spans if span.name == "agent.job_search_agent")
+    assert json.loads(jobs.attributes["langfuse.observation.input"])["arguments"]["city"] == "上海"
+    assert len(json.loads(jobs.attributes["langfuse.observation.output"])["artifact"]["jobs"]) == 3
+    career = next(span for span in spans if span.name == "agent.career_agent")
+    career_input = json.loads(career.attributes["langfuse.observation.input"])
+    assert career_input["resume_id"] == resume_id
+    assert response.json()["job_cards"][1]["company"] in career_input["jd_text"]
+    assert career_input["resume"]["projects"][0]["title"] == "题库助手"
+    assert json.loads(career.attributes["langfuse.observation.output"])["artifact"]["target"] == response.json()["advice_results"][0]["target"]
+
+
+def test_interview_preparation_and_knowledge_content(request, monkeypatch):
+    exporter = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(exporter))
+    monkeypatch.setattr("app.main.trace_provider", lambda _: provider)
+    app = request.getfixturevalue("persistent_app")
+    app.state.settings.environment = "development"
+    app.state.settings.langfuse_base_url = "http://localhost:3000"
+    app.state.settings.langfuse_capture_llm_content = True
+    app.state.model = InterviewModel()
+    source = KnowledgeSource(document_id="doc1", chunk_id="chunk1", filename="题库.pdf",
+                             section_path=["RAG"], page_start=1, page_end=1, excerpt="题库摘录")
+    monkeypatch.setattr("app.agents.interview_coach_agent.search_knowledge", lambda *_, **__: ("matched", [source]))
+    with TestClient(app) as client:
+        account(client)
+        resume_id, revision = save_resume(client)
+        result = client.post("/api/agent/chat", json={"message": "从我的题库查一下 RAG"})
+        assert result.status_code == 200, result.text
+        result = client.post("/api/interviews", json={
+            "role": "AI Agent 开发", "jd_text": "向量检索", "question_count": 2,
+            "request_id": "d" * 32, "resume_id": resume_id, "resume_revision": revision,
+        })
+        assert result.status_code == 201, result.text
+
+    spans = {span.name: span for span in exporter.get_finished_spans()}
+    for name in ("agent.interview_coach_agent", "agent.knowledge", "interview.analyze_resume",
+                 "interview.retrieve_questions", "interview.retrieval", "interview.prepare_questions"):
+        assert "langfuse.observation.input" in spans[name].attributes, name
+        assert "langfuse.observation.output" in spans[name].attributes, name
+    knowledge = json.loads(spans["agent.knowledge"].attributes["langfuse.observation.output"])
+    assert knowledge["sources"][0]["excerpt"] == "题库摘录"
+    retrieval = json.loads(spans["interview.retrieve_questions"].attributes["langfuse.observation.input"])
+    assert "Python" in retrieval["query"] and "向量检索" in retrieval["query"]
+    assert json.loads(spans["interview.retrieval"].attributes["langfuse.observation.output"])["selected"] == []
+    questions = json.loads(spans["interview.prepare_questions"].attributes["langfuse.observation.output"])["questions"]
+    assert len(questions) == 2 and all(question["reference_answer"] for question in questions)
 
 
 def test_frontend_receipt_attaches_to_original_trace_and_is_owner_bound(request, monkeypatch):

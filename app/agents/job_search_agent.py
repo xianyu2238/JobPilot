@@ -4,7 +4,7 @@ import re
 
 from app.agents.specialist import ToolAgent
 from app.agents.tools import make_search_boss_jobs
-from app.core.telemetry import observe, set_fields
+from app.core.telemetry import observe, set_fields, trace_content
 from app.services.boss_service import CITIES
 from app.services.match_service import MatchService
 
@@ -71,10 +71,14 @@ class JobSearchAgent(ToolAgent):
 
     @staticmethod
     async def search(service, query):
-        with observe("agent.job_search_agent", specialist="job_search_agent"):
+        with observe("agent.job_search_agent", specialist="job_search_agent") as specialist:
+            trace_content(specialist, input_data=query)
             with observe("agent.tool.search_boss_jobs", "tool", tool_name="search_boss_jobs") as observation:
+                trace_content(observation, input_data=query)
                 result = await service.search(query)
                 set_fields(observation, tool_status="success", result_count=len(result.jobs), cached=result.cached)
+                trace_content(observation, output_data=result)
+            trace_content(specialist, output_data=result)
         return result
 
     @staticmethod

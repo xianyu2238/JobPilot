@@ -15,7 +15,7 @@ from app.agents.tools import require_resume
 from app.schemas.agent import AgentInput, AgentResponse
 from app.api.context import boss_jobs, store, sessions
 from app.core.errors import AppError
-from app.core.telemetry import finish_agent, record_receipt, trace_fields, trace_reference
+from app.core.telemetry import finish_agent, record_receipt, trace_content, trace_fields, trace_reference
 from app.schemas.jobs import BossSearchInput
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
@@ -37,15 +37,18 @@ def trace_receipt(body: TraceReceipt, request: Request):
 @router.post("/chat", response_model=AgentResponse)
 async def agent_chat(body: AgentInput, request: Request):
     app = request.app.state
+    trace_content(input_data=body.model_dump(mode="json", exclude_none=True))
     repository = store(request)
     if body.resume_id and hasattr(repository, "current"):
         # Reject foreign IDs before exposing any context to the model.
         repository.get(body.resume_id, "resume")
     user = getattr(request.state, "user", None)
-    return await chat(
+    result = await chat(
         body, app.settings, app.agent_model, repository, sessions(request), boss_jobs(request), app.model,
         database=app.database, user_id=user.id if user else None, intent_router=app.intent_router,
     )
+    trace_content(output_data=result.model_dump(mode="json", exclude_none=True))
+    return result
 
 
 def continuation_response(session_id, answer, metadata):

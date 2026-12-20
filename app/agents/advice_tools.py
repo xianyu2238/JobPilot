@@ -8,7 +8,7 @@ from langchain_core.tools import tool
 
 from app.agents.tools import require_resume
 from app.core.errors import AppError
-from app.core.telemetry import record_error, state_change
+from app.core.telemetry import record_error, state_change, trace_content
 from app.schemas.advice import AdviceInput, AdviceResult
 from app.schemas.jobs import JobCard
 from app.services.document_service import compact
@@ -47,6 +47,12 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
             body = AdviceInput(jd_text=jd_text, job_index=job_index, target_role=target_role)
             resume = require_resume(store, resume_id, revision)
             description, label, basis, source_url = target(body)
+            trace_content(input_data={
+                "tool": "suggest_resume_changes" if kind == "resume" else "create_learning_plan",
+                "arguments": body, "resume_id": resume_id, "resume_revision": resume.revision,
+                "target": label, "basis": basis, "jd_text": hide_contacts(description),
+                "resume": json.loads(hide_contacts(json.dumps(resume.parsed_data.model_dump(mode="json"), ensure_ascii=False))),
+            })
             state_change("advice_input", advice_kind=kind, job_index=body.job_index,
                          resume_revision=resume.revision, target_basis=basis)
             key = (resume.revision, description, basis)

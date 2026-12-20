@@ -25,7 +25,7 @@ from app.agents.tools import require_resume
 from app.core.errors import AppError
 from app.core.telemetry import (
     BOSS_SEARCH_SKIPPED, corrected, deviation, finish_agent, observe, record_error, set_fields, span_error, state_change,
-    tool_name, trace_fields, trace_reference,
+    tool_name, trace_content, trace_fields, trace_reference,
 )
 from app.schemas.agent import AgentResponse, KnowledgeScope, KnowledgeSource
 from app.schemas.interview import InterviewOffer
@@ -49,12 +49,15 @@ REMEMBER = re.compile(r"^(?:请\s*)?(?:长期记住|保存求职偏好)[：:\s]*
 async def observe_tool_call(request, execute):
     name = tool_name(request.tool_call["name"])
     with observe(f"agent.tool.{name}", "tool", tool_name=name) as observation:
+        trace_content(observation, input_data={"tool": name, "arguments": request.tool_call["args"]})
         message = await execute(request)
         if observation.is_recording() and isinstance(message, ToolMessage):
             try:
                 result = json.loads(message.content)
             except (ValueError, TypeError):
                 result = None
+            trace_content(observation, output_data={"status": message.status,
+                          "content": result if result is not None else message.content, "artifact": message.artifact})
             ok = message.status != "error" and isinstance(result, dict) and result.get("ok") is True
             set_fields(observation, tool_status="success" if ok else "error")
             if not ok:
@@ -321,9 +324,14 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
 
     async def classify(_state):
         with observe("agent.intent") as observation:
+            trace_content(observation, input_data={
+                "message": human.content, "last_intent": last_kind, "job_filter_reply": job_filter,
+                "knowledge_scope": body.knowledge_scope, "knowledge_topic": body.knowledge_topic,
+            })
             offer = interview_offer(body, previous_jobs)
             if offer is not None:
                 set_fields(observation, intents="mock_interview", signals="explicit_request")
+                trace_content(observation, output_data={"intent": "mock_interview", "interview_offer": offer})
                 return {"interview_offer": offer, "matches": [], "tasks": [], "scope": KnowledgeScope(topic=offer.topic)}
             if body.knowledge_scope is not None:
                 matches = [IntentMatch("knowledge", human.content, ("指定范围",))]
@@ -334,6 +342,7 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
                 )
             set_fields(observation, intents=",".join(match.intent for match in matches),
                        signals=",".join(sorted({signal for match in matches for signal in match.signals})))
+            trace_content(observation, output_data={"matches": matches})
         uncertain = any("待澄清" in match.signals for match in matches)
         tasks = make_plan(matches, body, human.content) if not uncertain else []
         for task in tasks:

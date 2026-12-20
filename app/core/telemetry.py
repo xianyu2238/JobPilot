@@ -14,6 +14,7 @@ from traceback import extract_tb
 import time
 from urllib.parse import quote, urlsplit
 
+from fastapi.encoders import jsonable_encoder
 from opentelemetry import trace
 from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
 from opentelemetry.sdk.resources import Resource
@@ -23,6 +24,7 @@ from opentelemetry.trace import Span, Status, StatusCode, Tracer
 import requests
 
 from app.core.errors import AppError
+from app.core.config import Settings
 
 
 logger = logging.getLogger("jobpilot")
@@ -38,6 +40,7 @@ class TraceRun:
     root: Span
     reference: dict[str, str]
     name: str
+    content_settings: Settings | None = None
     first_issue: tuple[str, str] | None = None
     corrected: bool = False
     final_fields: dict = field(default_factory=dict)
@@ -119,7 +122,8 @@ def trace_request(tracer, settings, name, request_id):
             )
         root.set_attribute("langfuse.trace.name", name)
         set_fields(root, request_id=request_id, environment=settings.environment)
-        token = _run.set(TraceRun(tracer, root, reference, name))
+        content_settings = settings if llm_content_enabled(settings) else None
+        token = _run.set(TraceRun(tracer, root, reference, name, content_settings))
         try:
             yield root
         finally:
@@ -204,6 +208,20 @@ def llm_content_json(value, settings):
         if key:
             serialized = serialized.replace(json.dumps(key, ensure_ascii=False)[1:-1], "[redacted]")
     return re.sub(r"(?i)\b(?:Bearer +[A-Za-z0-9._~+/=-]+|(?:sk|pk)-[A-Za-z0-9_-]{8,})", "[redacted]", serialized)
+
+
+def trace_content(span=None, *, input_data=None, output_data=None):
+    run = _run.get()
+    target = span if span is not None else trace.get_current_span()
+    if run is None or run.content_settings is None or not target.is_recording():
+        return
+    for name, value in (("input", input_data), ("output", output_data)):
+        if value is not None:
+            try:
+                serialized = llm_content_json(jsonable_encoder(value), run.content_settings)
+                target.set_attribute(f"langfuse.observation.{name}", serialized)
+            except (TypeError, ValueError):
+                logger.warning("trace_content_serialization_failed field=%s", name)
 
 
 def llm_request_fields(span, body, *, content_settings):

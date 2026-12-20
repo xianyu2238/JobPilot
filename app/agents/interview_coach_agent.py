@@ -10,7 +10,7 @@ from starlette.concurrency import run_in_threadpool
 from app.agents.interview_graph import build_interview_graph
 from app.agents.specialist import ToolAgent
 from app.core.errors import AppError
-from app.core.telemetry import observe, set_fields, span_error
+from app.core.telemetry import observe, set_fields, span_error, trace_content
 from app.services.knowledge_search import search_knowledge
 
 
@@ -46,14 +46,17 @@ class InterviewCoachAgent(ToolAgent):
         async def search(query: str):
             """在当前用户选定的私人知识库范围内检索可引用的原文。"""
             with observe("agent.knowledge", "retriever", probe=probe, topic_selected=scope.topic is not None) as observation:
+                trace_content(observation, input_data={"query": query, "scope": scope, "probe": probe})
                 try:
                     status, sources = await run_in_threadpool(
                         search_knowledge, database, settings, owner, query, scope, deadline, probe=probe,
                     )
                 except AppError as exc:
                     span_error(observation, exc.code)
+                    trace_content(observation, output_data={"code": exc.code, "message": exc.message, "sources": []})
                     return json.dumps({"code": exc.code, "message": exc.message}, ensure_ascii=False), []
                 set_fields(observation, retrieval_status=status, result_count=len(sources))
+                trace_content(observation, output_data={"status": status, "sources": sources})
                 return status, sources
 
         super().__init__("interview_coach_agent", [search])
