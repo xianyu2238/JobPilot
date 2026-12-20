@@ -87,8 +87,8 @@ class ConversationMemory:
         query = details.get("boss_continuation") or details.get("job_search_condition") or next(
             (step["boss_query"] for step in details.get("tool_steps", []) if step.get("boss_query")), None,
         )
-        descriptions = {"title", "company", "salary", "location", "experience", "education", "requirements", "company_info"}
-        cards = [{key: hide_contacts(value) if key in descriptions else value for key, value in card.items()}
+        descriptions = {"title", "company", "salary", "location", "experience", "education", "requirements", "job_description", "company_info"}
+        cards = [{key: hide_contacts(value) if key in descriptions and isinstance(value, str) else value for key, value in card.items()}
                  for card in details["job_cards"]]
         return JobWork(sequence=sequence, condition=query, cards=cards)
 

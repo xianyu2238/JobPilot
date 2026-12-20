@@ -142,7 +142,15 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
     career = CareerAgent(
         store, analysis_model, body.resume_id, revision, get_jobs=lambda: jobs_context["cards"],
         jd_context=body.jd_text, user_materials=[question], deadline=deadline,
+        get_job_detail=getattr(boss_service, "detail", None),
     )
+    active_advice = [
+        {"name": TOOLS[task.intent], "args": task.args, "depends_on": task.depends_on}
+        for task in tasks if task.intent in {"resume_advice", "learning_plan"} and not task.missing
+        and (saved_steps.get(task.id, {}).get("status") not in {"completed", "failed", "needs_input"}
+             or task.id == resume_step)
+    ]
+    career.set_advice_batch(active_advice)
     specialists = [career]
     if boss_service is not None:
         specialists.append(JobSearchAgent(boss_service))
@@ -207,7 +215,9 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                 if started >= deadline:
                     raise AppError(504, "AGENT_TIMEOUT", "本轮执行时间已用完，请重试剩余任务。")
                 args = dict(task.args)
-                if task.intent in {"resume_advice", "learning_plan"} and (dependencies or "job_index" in args):
+                if task.intent in {"resume_advice", "learning_plan"} and (
+                    "job_index" in args or dependencies and not (args.get("jd_text") or args.get("target_role") or body.jd_text)
+                ):
                     cards = dependencies[0]["cards"] if dependencies else jobs_context["cards"]
                     index = args.get("job_index")
                     if index is None and len(cards) == 1:

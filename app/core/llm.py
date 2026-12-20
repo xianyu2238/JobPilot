@@ -120,7 +120,7 @@ class ModelClient:
                     retry = attempt == 0 and not isinstance(exc, httpx.ReadTimeout)
                     model_failure(span, "LLM_TIMEOUT", stage="transport", attempt=attempt + 1, exception=exc, will_retry=retry)
                     if not retry:
-                        stage = {"Recognition": "图片文字识别", "ParsedResume": "简历结构化抽取", "ResumeDraft": "简历结构化抽取", "MatchDraft": "简历建议分析"}.get(schema.__name__, "模型处理")
+                        stage = {"Recognition": "图片文字识别", "ParsedResume": "简历结构化抽取", "ResumeDraft": "简历结构化抽取", "MatchDraft": "简历建议分析", "ResumeAdviceDraft": "简历建议分析", "LearningPlanDraft": "学习计划生成"}.get(schema.__name__, "模型处理")
                         raise AppError(504, "LLM_TIMEOUT", f"{stage}超时。请检查模型服务/代理连接，或缩短材料后重试；后端日志包含具体超时步骤。") from None
                 except httpx.RequestError as exc:
                     model_failure(span, "LLM_UPSTREAM_ERROR", stage="transport", attempt=attempt + 1, exception=exc, will_retry=attempt == 0)

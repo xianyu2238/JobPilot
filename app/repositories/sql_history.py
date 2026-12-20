@@ -83,7 +83,7 @@ class HistoryRepository:
         with self.db.transaction() as session:
             for card in cards:
                 session.add(Job(user_id=self.user_id, basis="job_card", title=card["title"],
-                    description=card.get("requirements", ""), source_url=card.get("source_url"),
+                    description=card.get("job_description") or card.get("requirements", ""), source_url=card.get("source_url"),
                     city=card.get("location"), snapshot=card))
 
     def record_analysis(self, resume_id, revision, description, result, model_name, basis, title, source_url):

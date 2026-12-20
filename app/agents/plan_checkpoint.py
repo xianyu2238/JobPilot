@@ -81,7 +81,7 @@ def pending_search(checkpoint, query):
     return None
 
 
-async def continue_after_search(checkpoint, search, cards, step, *, store, model, settings, database, user_id, deadline):
+async def continue_after_search(checkpoint, search, cards, step, *, store, model, settings, database, user_id, deadline, boss_service=None):
     # The connection endpoint already fetched this batch. Replay only its dependents.
     search.waiting = ""
     tasks = [search if item["id"] == search.id else Task(**item) for item in checkpoint["tasks"]]
@@ -97,7 +97,7 @@ async def continue_after_search(checkpoint, search, cards, step, *, store, model
     body = AgentInput(message=saved["question"], resume_id=saved["resume_id"],
                       resume_revision=saved["resume_revision"], jd_text=saved["jd_text"])
     result = await execute_plan(
-        tasks, body, store, body.resume_revision, None, model, saved["previous_jobs"],
+        tasks, body, store, body.resume_revision, boss_service, model, saved["previous_jobs"],
         database=database, settings=settings, user_id=user_id, scope=scope,
         question=saved["question"], deadline=deadline, checkpoint=saved,
     )

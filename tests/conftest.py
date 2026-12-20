@@ -68,16 +68,22 @@ def fake_completion(request: httpx.Request) -> httpx.Response:
             "projects": [{"title": "API", "description": "Built an API using Python and FastAPI.", "source_ids": [project_source]}],
             "skills": [{"name": skill["name"], "level": "applied", "source_ids": [project_source]} for skill in RESUME["skills"]],
         }
-    elif '"title": "MatchDraft"' in system:
+    elif any(f'"title": "{name}"' in system for name in ("MatchDraft", "ResumeAdviceDraft", "LearningPlanDraft")):
         data = json.loads(body["messages"][1]["content"])
+        python_ref = next((item["id"] for item in data["jd_sources"] if "Python" in item["text"]), data["jd_sources"][0]["id"])
+        redis_ref = next((item["id"] for item in data["jd_sources"] if "Redis" in item["text"]), python_ref)
         result = {
             "overview": "简历具备 Python 项目依据，建议核对并补充岗位相关经历。",
             "resume_suggestions": [{"priority": "高", "target": "项目描述", "reason": "已有 Python 证据，可补充本人职责。",
-                                    "action": "说明实际承担的接口工作，不编造指标。", "source_ids": [data["sources"][0]["id"]] if data["sources"] else [], "jd_quote": "Python"}],
+                                    "action": "说明实际承担的接口工作，不编造指标。", "source_ids": [data["sources"][0]["id"]] if data["sources"] else [], "jd_source_id": python_ref}],
             "learning_suggestions": [{"priority": "低", "topic": "Redis", "task": "若尚未掌握，可实现一个带过期时间的缓存练习。",
-                                      "deliverable": "可运行示例与测试", "jd_quote": "Redis experience is preferred."}],
+                                      "deliverable": "可运行示例与测试", "jd_source_id": redis_ref}],
             "warnings": [],
         }
+        if '"title": "LearningPlanDraft"' in system:
+            result.pop("resume_suggestions")
+        if '"title": "ResumeAdviceDraft"' in system:
+            result.pop("learning_suggestions")
     else:
         assert body["messages"][1]["content"][1]["image_url"]["url"].startswith("data:image/png;base64,")
         result = {"text": TEXT, "warnings": []}

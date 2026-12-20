@@ -12,7 +12,7 @@ from app.agents.tools import require_resume
 from app.core.errors import AppError
 from app.core.telemetry import record_error, state_change, trace_content
 from app.schemas.advice import AdviceInput, AdviceResult
-from app.schemas.jobs import JobCard
+from app.schemas.jobs import JobCard, MAX_JOB_DESCRIPTION
 from app.services.document_service import compact
 from app.services.match_service import MatchService
 from app.services.resume_service import hide_contacts
@@ -20,10 +20,11 @@ from app.services.resume_service import hide_contacts
 logger = logging.getLogger("jobpilot.advice_tools")
 
 
-def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context, user_materials, deadline):
+def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context, user_materials, deadline, combine_advice, get_job_detail=None):
     tasks = {}
+    detail_tasks = {}
 
-    def target(body):
+    async def target(body):
         choices = bool(body.jd_text) + (body.job_index is not None) + bool(body.target_role)
         if choices > 1:
             raise AppError(422, "ADVICE_TARGET_AMBIGUOUS", "请指定一个目标：粘贴的JD、岗位卡片序号或岗位名称。")
@@ -32,8 +33,19 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
             if body.job_index > len(cards):
                 raise AppError(422, "ADVICE_JOB_NOT_FOUND", "该序号的岗位不存在，请先搜索岗位或提供岗位描述。")
             card = JobCard.model_validate(cards[body.job_index - 1])
-            description = "\n".join([f"岗位：{card.title}", f"公司：{card.company}", f"地点：{card.location}",
-                                       f"经验：{card.experience}", f"学历：{card.education}", f"要求摘要：{card.requirements}"])
+            if not card.job_description and get_job_detail is not None:
+                if card.source_url not in detail_tasks:
+                    detail_tasks[card.source_url] = asyncio.create_task(get_job_detail(card, deadline=deadline))
+                try:
+                    detail = await detail_tasks[card.source_url]
+                except AppError as exc:
+                    raise AppError(409, "ADVICE_JD_REQUIRED", exc.message + " 也可以打开原职位复制职位描述，粘贴到对话中继续分析。") from None
+                if isinstance(detail, str) and detail.strip():
+                    card.job_description = detail.strip()[:MAX_JOB_DESCRIPTION]
+                    cards[body.job_index - 1] = card.model_dump(mode="json")
+            if not card.job_description:
+                raise AppError(409, "ADVICE_JD_REQUIRED", "尚未取得该岗位的职位描述。请打开原职位复制完整 JD，粘贴到对话中继续分析。")
+            description = card.job_description
             return description, card.title + " · " + card.company, "job_card", card.source_url
         if body.target_role:
             return "目标岗位方向：" + body.target_role, body.target_role, "role", None
@@ -50,21 +62,22 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
         try:
             body = AdviceInput(jd_text=jd_text, job_index=job_index, target_role=target_role)
             resume = require_resume(store, resume_id, revision)
-            description, label, basis, source_url = target(body)
+            description, label, basis, source_url = await target(body)
             trace_content(input_data={
                 "tool": action,
                 "arguments": body, "resume_id": resume_id, "resume_revision": resume.revision,
                 "target": label, "basis": basis, "jd_text": hide_contacts(description),
                 "resume": json.loads(hide_contacts(json.dumps(resume.parsed_data.model_dump(mode="json"), ensure_ascii=False))),
             })
-            state_change("advice_input", advice_kind=kind, job_index=body.job_index,
+            analysis_kind = "both" if combine_advice() else kind
+            state_change("advice_input", advice_kind=kind, analysis_kind=analysis_kind, job_index=body.job_index,
                          resume_revision=resume.revision, target_basis=basis)
-            key = (resume.revision, description, basis)
+            key = (resume.revision, description, basis, analysis_kind)
             if key not in tasks:
                 tasks[key] = asyncio.create_task(asyncio.to_thread(
                     MatchService(store, model).analyze, resume_id, description, resume.revision,
                     deadline=deadline, general_role=basis == "role",
-                    target_basis=basis, target_label=label, source_url=source_url,
+                    target_basis=basis, target_label=label, source_url=source_url, advice_kind=analysis_kind,
                 ))
             analysis = await tasks[key]
             require_resume(store, resume_id, resume.revision)
@@ -72,7 +85,7 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
             if basis == "role":
                 notes.append("仅按岗位名称生成通用方向建议，不代表某家企业的明确要求。")
             elif basis == "job_card":
-                notes.append("分析依据为已采集的岗位卡片摘要，不代表完整JD。")
+                notes.append("分析依据为 BOSS 直聘职位详情页的原文描述。")
             advice = AdviceResult(
                 kind=kind, resume_id=resume_id, resume_revision=resume.revision, target=label, basis=basis,
                 overview=analysis.overview,

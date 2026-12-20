@@ -31,8 +31,8 @@ def render_job_cards(cards):
                     st.text(job.title)
                     if job.company_info:
                         st.text(job.company_info)
-                    st.caption("岗位要求（原文摘要）")
-                    st.text(job.requirements)
+                    st.caption("职位描述（原文）" if job.job_description else "岗位要求（搜索列表摘要）")
+                    st.text(job.job_description or job.requirements)
                     fetched = job.fetched_at.astimezone(ZoneInfo("Asia/Shanghai")).strftime("%Y-%m-%d %H:%M")
                     st.caption(f"来源：{job.source} · 采集于 {fetched}")
                 st.link_button("查看原职位", job.source_url, width="stretch")

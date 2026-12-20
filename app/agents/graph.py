@@ -66,8 +66,10 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
     memory_defaults = memory_defaults or {}
     jobs_context = {"cards": previous_jobs or []}
     execution = {"wrap_tool_call": observe_tool_call, "handle_tool_errors": INVALID_TOOL}
-    specialists = [CareerAgent(store, analysis_model, resume_id, revision, get_jobs=lambda: jobs_context["cards"],
-                               jd_context=jd_text, user_materials=user_materials or [], deadline=deadline, **execution)]
+    career = CareerAgent(store, analysis_model, resume_id, revision, get_jobs=lambda: jobs_context["cards"],
+                         jd_context=jd_text, user_materials=user_materials or [], deadline=deadline,
+                         get_job_detail=getattr(boss_service, "detail", None), **execution)
+    specialists = [career]
     if boss_service is not None:
         specialists.append(JobSearchAgent(boss_service, **execution))
     owners = {tool.name: specialist for specialist in specialists for tool in specialist.tools}
@@ -173,6 +175,7 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
         if len(searches) > 1 or searches and state["job_search_performed"]:
             messages = [tool_message(failure_result(call["name"], "BOSS_SEARCH_LIMIT", "每轮最多查询一组岗位；如需其他条件，请另发一条消息。"), call["id"]) for call in calls]
         else:
+            career.set_advice_batch(calls)
             messages = await asyncio.gather(*(delegate(call) for call in calls))
         steps, stop = list(state["tool_steps"]), ""
         cards, searched = list(state["job_cards"]), state["job_search_performed"]

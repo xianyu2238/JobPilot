@@ -12,6 +12,7 @@ BOSS_CONTINUABLE_ERRORS = {
     "BOSS_CONNECT_REQUIRED", "BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED",
     "BOSS_TIMEOUT", "BOSS_BROWSER_UNAVAILABLE", "BOSS_NAVIGATION_FAILED",
 }
+MAX_JOB_DESCRIPTION = 14000
 
 
 def canonical_job_url(value: str) -> str:
@@ -32,6 +33,7 @@ class JobCard(Schema):
     experience: str = Field(default="未提供", max_length=100)
     education: str = Field(default="未提供", max_length=100)
     requirements: str = Field(default="未提供", max_length=800)
+    job_description: str | None = Field(default=None, min_length=1, max_length=MAX_JOB_DESCRIPTION)
     company_info: str = Field(default="", max_length=300)
     employment_type: Literal["fulltime", "internship", "unknown"] = "unknown"
     source_url: str

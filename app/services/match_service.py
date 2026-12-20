@@ -1,34 +1,51 @@
 """Direct advice from pasted JD text; no standalone requirement extraction."""
 
 import json
+import re
 
 from app.core.errors import AppError
 from app.core.llm import ModelClient
 from app.core.telemetry import corrected, deviation, record_error, state_change
 from app.repositories.memory import MemoryRepository
-from app.schemas.business import EditAdvice, Evidence, MatchDraft, MatchResponse
-from app.services.document_service import compact, normalize_text
+from app.schemas.business import AdviceKind, EditAdvice, Evidence, LearningAdvice, LearningPlanDraft, MatchDraft, MatchResponse, ResumeAdviceDraft
+from app.services.document_service import normalize_text
 from app.services.resume_service import hide_contacts
 
-INSTRUCTIONS = """直接对照用户提供的 JD 和已保存的个人信息，简短概括匹配程度，重点给出简历修改建议和学习任务。
+INSTRUCTIONS = """直接对照岗位资料和已保存的个人信息，简短概括匹配情况。
 不输出岗位要求列表或匹配百分比，不推测录用概率。不要编造经历、指标或技能。
-修改建议应指向具体段落，区分已有经历表达不足与需要确认的能力；补充内容必须使用条件措辞。
-学习任务按岗位相关性排序，给出可执行练习和预期成果，尊重优先/必须、且/或关系。
-每条建议的 jd_quote 必须是输入 JD 的连续原文。source_ids 引用给定简历片段编号，
-程序会回填原文；没有对应经历时 source_ids 为空，并明确提示先核对本人情况。
+每条建议的 jd_source_id 必须选择 jd_sources 中实际存在且与建议有关的岗位原文编号（j 开头）。
+简历内容是个人经历，不能作为企业岗位要求引用。程序会根据岗位编号回填原文，无需自行复述或拼接引文。
 只从简历的明确证据说明优势，信息不足时写待确认，不把未提及解释为不会。
-技能 level=planned/negated/uncertain 不可当作已掌握。修改建议最多 6 条，学习任务最多 5 条。
+技能 level=planned/negated/uncertain 不可当作已掌握。
 planned仅代表有学习计划，不能据此断言完全不会；信息未填写时可建议补充，不断言用户没有相应经历。
 warnings仅说明识别不清、信息不足或需要核对的事实，不预测筛选淘汰、录用结果或夸大风险。
+"""
+RESUME_INSTRUCTIONS = """生成简历修改建议，最多 6 条，指向具体段落，区分已有经历表达不足与需要确认的能力；补充内容必须使用条件措辞。
+source_ids 只能引用 sources 中实际存在的简历片段编号（r 开头），程序会回填原文；没有对应经历时 source_ids 为空，并提示先核对本人情况。
 origin=user 是用户已保存的补充，可用于分析，但不能称为原文件证据；没有原文时 source_ids 留空。
 """
+LEARNING_INSTRUCTIONS = """生成学习计划，最多 5 条，按岗位相关性排序，给出可执行练习和预期成果，尊重优先/必须、且/或关系。
+岗位材料没有列出技术要求但提供了岗位名称时，应基于岗位名称和用户的实际能力给出可执行的通用练习，以岗位名称所在的 jd_source_id 为依据，并明确通用建议不代表企业明确要求。
+"""
+
+
+def jd_references(text):
+    references = {}
+    for fragment in re.split(r"\n+|(?<=[。！？；;])|(?<=[.!?])\s+", text):
+        fragment = fragment.strip()
+        for start in range(0, len(fragment), 1000):
+            if quote := fragment[start:start + 1000].strip():
+                references[f"j{len(references) + 1}"] = quote
+    return references
 
 
 class MatchService:
     def __init__(self, store: MemoryRepository, model: ModelClient):
         self.store, self.model = store, model
 
-    def analyze(self, resume_id: str, jd_text: str, resume_revision: int | None = None, *, deadline: float | None = None, general_role: bool = False, target_basis=None, target_label=None, source_url=None) -> MatchResponse:
+    def analyze(self, resume_id: str, jd_text: str, resume_revision: int | None = None, *, deadline: float | None = None,
+                general_role: bool = False, target_basis=None, target_label=None, source_url=None,
+                advice_kind: AdviceKind = "both") -> MatchResponse:
         text = normalize_text(jd_text)
         if not text or len(text) > 15000:
             raise AppError(422, "INPUT_INVALID", "请粘贴非空且不超过 15000 字符的岗位描述。")
@@ -37,25 +54,43 @@ class MatchService:
             raise AppError(409, "RESUME_VERSION_CONFLICT", "个人信息已更新，请重新加载最新保存版本后再分析。")
         if resume.parse_status == "text_ready":
             raise AppError(409, "RESUME_NOT_STRUCTURED", "请先识别整理个人信息，或手动填写并保存。")
+        jd_sources = jd_references(text)
         sources: dict[str, Evidence] = {}
         seen = set()
-        for field in ("education", "experiences", "projects", "skills"):
-            for item in getattr(resume.parsed_data, field):
-                for evidence in item.evidence:
-                    key = (evidence.page, evidence.quote)
-                    if key not in seen:
-                        seen.add(key)
-                        sources[f"r{len(sources) + 1}"] = evidence
+        if advice_kind != "learning":
+            for field in ("education", "experiences", "projects", "skills"):
+                for item in getattr(resume.parsed_data, field):
+                    for evidence in item.evidence:
+                        key = (evidence.page, evidence.quote)
+                        if key not in seen:
+                            seen.add(key)
+                            sources[f"r{len(sources) + 1}"] = evidence
+        instructions = INSTRUCTIONS
+        if advice_kind != "learning":
+            instructions += RESUME_INSTRUCTIONS
+        if advice_kind != "resume":
+            instructions += LEARNING_INSTRUCTIONS
+        if general_role:
+            instructions += "\n本次输入仅为目标岗位名称，只生成通用方向建议，不声称企业明确要求某技能。"
+        elif target_basis == "job_card":
+            instructions += "\n本次输入为招聘平台职位详情页的职位描述。以岗位职责和任职要求的原文制定具体建议，严格区分岗位原文和个人经历。"
+        schema = {"resume": ResumeAdviceDraft, "learning": LearningPlanDraft, "both": MatchDraft}[advice_kind]
+        resume_data = resume.parsed_data.model_dump() if advice_kind != "learning" else {
+            field: [item.model_dump(exclude={"evidence"}) for item in getattr(resume.parsed_data, field)]
+            for field in ("education", "experiences", "projects", "skills")
+        }
 
         draft = self.model.extract(
-            MatchDraft, INSTRUCTIONS + ("\n本次输入仅为目标岗位名称。只能生成该方向的通用建议，不能声称企业明确要求某技能；jd_quote 只能引用目标方向原文，不编造JD。" if general_role else ""),
+            schema, instructions,
             hide_contacts(json.dumps({
-                "jd_text": text, "resume": resume.parsed_data.model_dump(),
+                "jd_text": text, "jd_sources": [{"id": key, "text": quote} for key, quote in jd_sources.items()],
+                "target_position": target_label,
+                "resume": resume_data,
                 "resume_warnings": resume.warnings,
                 "sources": [{"id": key, "page": value.page, "text": value.quote} for key, value in sources.items()],
             }, ensure_ascii=False)), max_tokens=4500, deadline=deadline,
         )
-        edits, learning, rejected = self._check_references(draft, text, sources)
+        edits, learning, rejected = self._check_references(draft, jd_sources, sources)
         overview, warnings = draft.overview, draft.warnings
         if rejected:
             overview = "已根据可核实的依据筛选建议。"
@@ -66,9 +101,10 @@ class MatchService:
                 record_error(code, stage="evidence_validation", field_path=field_path, resolution=resolution)
             state_change("advice_evidence", invalid_reference_count=len(rejected),
                          kept_resume_suggestions=len(edits), kept_learning_suggestions=len(learning),
-                         skipped_resume_suggestions=len(draft.resume_suggestions) - len(edits),
-                         skipped_learning_suggestions=len(draft.learning_suggestions) - len(learning))
-            corrected(first_code)
+                         skipped_resume_suggestions=len(getattr(draft, "resume_suggestions", [])) - len(edits),
+                         skipped_learning_suggestions=len(getattr(draft, "learning_suggestions", [])) - len(learning))
+            if (not getattr(draft, "resume_suggestions", []) or edits) and (not getattr(draft, "learning_suggestions", []) or learning):
+                corrected(first_code)
         result = MatchResponse(
             resume_id=resume_id, overview=overview, resume_suggestions=edits,
             learning_suggestions=learning,
@@ -79,21 +115,16 @@ class MatchService:
             raise AppError(409, "RESUME_VERSION_CONFLICT", "个人信息在分析期间已更新，请重新分析。")
         if hasattr(self.store, "record_analysis"):
             result.analysis_id = self.store.record_analysis(resume_id, resume.revision, text,
-                result.model_dump(mode="json"), self.model.settings.llm_model,
+                {**result.model_dump(mode="json"), "advice_kind": advice_kind}, self.model.settings.llm_model,
                 target_basis or ("role" if general_role else "jd"), target_label or text[:100], source_url)
         return result
 
     @staticmethod
-    def _check_references(draft: MatchDraft, text: str, sources: dict[str, Evidence]):
-        jd = compact(text)
+    def _check_references(draft, jd_sources: dict[str, str], sources: dict[str, Evidence]):
         edits, learning, rejected = [], [], []
 
-        def supported(quote: str) -> bool:
-            normalized = compact(quote)
-            return bool(normalized and normalized in jd)
-
-        for index, advice in enumerate(draft.resume_suggestions):
-            jd_quote = advice.jd_quote if supported(advice.jd_quote) else None
+        for index, advice in enumerate(getattr(draft, "resume_suggestions", [])):
+            jd_quote = jd_sources.get(advice.jd_source_id)
             original_quote = "\n".join(sources[key].quote for key in dict.fromkeys(advice.source_ids)
                                        if key in sources) or None
             invalid_source = any(key not in sources for key in advice.source_ids)
@@ -101,7 +132,7 @@ class MatchService:
             resolution = "reference_removed" if keep else "suggestion_skipped"
             path = f"resume_suggestions[{index}]"
             if jd_quote is None:
-                rejected.append(("UNSUPPORTED_JD_QUOTE", f"{path}.jd_quote", resolution))
+                rejected.append(("UNKNOWN_JD_SOURCE_ID", f"{path}.jd_source_id", resolution))
             if invalid_source:
                 rejected.append(("UNKNOWN_RESUME_SOURCE_ID", f"{path}.source_ids", resolution))
             if not keep:
@@ -120,10 +151,10 @@ class MatchService:
             edits.append(EditAdvice(priority=advice.priority, target=target, reason=reason, action=action,
                                     original_quote=original_quote, jd_quote=jd_quote))
 
-        for index, advice in enumerate(draft.learning_suggestions):
-            if supported(advice.jd_quote):
-                learning.append(advice)
+        for index, advice in enumerate(getattr(draft, "learning_suggestions", [])):
+            if quote := jd_sources.get(advice.jd_source_id):
+                learning.append(LearningAdvice(**advice.model_dump(exclude={"jd_source_id"}), jd_quote=quote))
             else:
-                rejected.append(("UNSUPPORTED_JD_QUOTE", f"learning_suggestions[{index}].jd_quote",
+                rejected.append(("UNKNOWN_JD_SOURCE_ID", f"learning_suggestions[{index}].jd_source_id",
                                  "suggestion_skipped"))
         return edits, learning, rejected

@@ -33,6 +33,7 @@ def waiting_for(action, code):
         "RESUME_REQUIRED": "resume",
         "RESUME_NOT_STRUCTURED": "resume",
         "ADVICE_TARGET_REQUIRED": "target",
+        "ADVICE_JD_REQUIRED": "target",
         "ADVICE_JOB_NOT_FOUND": "previous_job",
     }.get(code, "")
 

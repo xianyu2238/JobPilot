@@ -68,23 +68,32 @@ def test_listener_ignores_other_hosts_and_stops_for_verification():
         wait_job_packet(page, time.monotonic() + 2)
 
 
-def test_collector_listens_before_one_navigation_and_stops(monkeypatch, settings):
+def test_collector_reads_details_only_for_filtered_requested_jobs(monkeypatch, settings):
     import app.services.boss_drission as module
     actions = []
     packet = SimpleNamespace(url="https://www.zhipin.com/wapi/zpgeek/search/joblist.json", response=SimpleNamespace(body=response_body()))
     listener = SimpleNamespace(start=lambda _: actions.append("listen"), wait=lambda **_: packet,
                                stop=lambda: actions.append("stop"))
-    page = SimpleNamespace(listen=listener, get=lambda url, **_: actions.append(url),
-                           url="https://www.zhipin.com/web/geek/jobs", html="")
+    page = SimpleNamespace(listen=listener, url="https://www.zhipin.com/web/geek/jobs", html="")
+
+    def navigate(url, **_):
+        actions.append(url)
+        page.url = url
+        page.html = '<div class="job-sec-text">职责：Python 接口开发。<br>要求：熟悉 SQL。</div>' if "/job_detail/" in url else ""
+        return True
+
+    page.get = navigate
     @contextmanager
     def opened(_):
         yield page
         actions.append("closed")
     monkeypatch.setattr(module, "open_page", opened)
-    jobs, warnings = collect_jobs(settings, BossSearchInput(keyword="Python", city="上海", job_type="fulltime"), time.monotonic() + 5)
-    assert len(jobs) == 5 and warnings
-    assert actions[0] == "listen" and actions[-2:] == ["stop", "closed"]
-    assert len([action for action in actions if action.startswith("https://")]) == 1
+    jobs, warnings = collect_jobs(settings, BossSearchInput(keyword="Python", city="上海", job_type="fulltime"), time.monotonic() + 15)
+    assert len(jobs) == 5 and not warnings
+    assert actions[0] == "listen" and actions[2] == "stop" and actions[-1] == "closed"
+    assert len([action for action in actions if action.startswith("https://")]) == 4
+    assert all(job.job_description == "职责：Python 接口开发。\n要求：熟悉 SQL。" for job in jobs[:3])
+    assert all(job.job_description is None for job in jobs[3:])
 
 
 def test_more_results_stop_at_requested_count_after_deduplication():
@@ -100,6 +109,35 @@ def test_more_results_stop_at_requested_count_after_deduplication():
     query = BossSearchInput(keyword="Python", city="上海", job_type="fulltime", limit=5)
     jobs = collect_more(page, query, parse_job_response(first), first, time.monotonic() + 10)
     assert len(scrolls) == 1 and len(jobs) == 5
+
+
+def test_detail_reader_stops_when_site_requires_verification():
+    from app.services.boss_drission import read_job_description
+
+    job = parse_job_response(response_body(1))[0]
+    page = SimpleNamespace(url="https://www.zhipin.com/web/passport/zp/verify.html", html="请完成验证",
+                           get=lambda *_, **__: True)
+    with pytest.raises(AppError, match="BOSS_VERIFICATION_REQUIRED"):
+        read_job_description(page, job, time.monotonic() + 2)
+
+
+def test_detail_collection_uses_connected_owners_profile(settings, monkeypatch):
+    from app.services import boss_drission
+
+    manager = BossConnections(settings)
+    marker = profile_path(manager.browser_settings("owner")) / CONNECTION_MARKER
+    marker.parent.mkdir(parents=True)
+    marker.write_text("connection", encoding="utf8")
+    card = parse_job_response(response_body(1))[0]
+    def collect(browser_settings, selected, _deadline, connection_id):
+        assert profile_path(browser_settings) == profile_path(manager.browser_settings("owner"))
+        assert selected.source_url == card.source_url and connection_id == "connection"
+        return "岗位职责：开发 Python 接口。"
+    monkeypatch.setattr(boss_drission, "collect_job_detail", collect)
+    service = BossJobService(settings)
+    assert asyncio.run(manager.detail(service, "owner", card)) == "岗位职责：开发 Python 接口。"
+    with pytest.raises(AppError, match="BOSS_CONNECT_REQUIRED"):
+        asyncio.run(manager.detail(service, "different_owner", card))
 
 
 def test_api_response_collector_defaults_to_three_jobs(client, application):

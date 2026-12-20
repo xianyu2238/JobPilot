@@ -147,7 +147,7 @@ def test_search_then_learning_plan_uses_the_requested_card(client, application, 
     if num_results == 3:
         assert result["plan"][1]["status"] == "completed"
         assert result["advice_results"][0]["source_url"] == result["job_cards"][1]["source_url"]
-        assert len(analysis) == 1 and "测试公司1" in analysis[0]["jd_text"]
+        assert len(analysis) == 1 and analysis[0]["jd_text"] == result["job_cards"][1]["job_description"]
     else:
         assert result["plan"][1]["status"] == "needs_input"
         assert not result["advice_results"] and not analysis

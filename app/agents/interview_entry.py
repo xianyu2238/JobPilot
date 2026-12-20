@@ -24,6 +24,6 @@ def interview_offer(body, previous_jobs):
         if 1 <= index <= len(previous_jobs):
             card = previous_jobs[index - 1]
             role = card["title"]
-            jd = jd or "\n".join((card["title"], card["company"], card["requirements"]))
+            jd = jd or "\n".join((card["title"], card.get("job_description") or card["requirements"]))
     topic = body.knowledge_scope.topic if body.knowledge_scope is not None else body.knowledge_topic
     return InterviewOffer(role=role[:160], jd_text=jd[:15000], topic=topic)

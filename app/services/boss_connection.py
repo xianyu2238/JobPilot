@@ -13,10 +13,10 @@ from uuid import uuid4
 from app.core.errors import AppError
 from app.core.telemetry import trace_fields
 from app.services.boss_drission import (
-    CONNECTION_MARKER, LIST_RESPONSE, LIST_WARNING, collect_more, has_account_menu, lock_profile, open_page, open_search,
+    CONNECTION_MARKER, LIST_RESPONSE, LIST_WARNING, collect_more, enrich_job_details, has_account_menu, lock_profile, open_page, open_search,
     LOGIN_EXPIRED, connection_state, parse_job_response, profile_path, read_connection, require_connection, wait_job_packet,
 )
-from app.services.boss_service import search_url
+from app.services.boss_service import BossJobService, search_url
 from app.schemas.jobs import BossSearchInput, JobCard
 
 
@@ -36,6 +36,7 @@ class Login:
     message: str | None = None
     finished_at: float = 0
     jobs: list[JobCard] | None = None
+    warnings: list[str] = field(default_factory=list)
 
 
 class BossConnections:
@@ -55,6 +56,7 @@ class BossConnections:
     def scoped_service(self, service, owner):
         return SimpleNamespace(
             search=partial(self.search, service, owner),
+            detail=partial(self.detail, service, owner),
             is_connected=lambda: self.status(owner)["connected"],
         )
 
@@ -68,7 +70,8 @@ class BossConnections:
             login = self._logins.get(owner)
             if (login and login.id == connection and login.query == query and login.jobs is not None
                     and time.monotonic() - login.finished_at < 120):
-                return service.result(query, login.jobs, [LIST_WARNING])
+                warnings = login.warnings or ([LIST_WARNING] if any(not job.job_description for job in service._filter(login.jobs, query)) else [])
+                return service.result(query, login.jobs, warnings)
         try:
             return await service.search(query, browser_settings=settings, connection_id=connection)
         except AppError as exc:
@@ -77,6 +80,21 @@ class BossConnections:
                     marker = profile / CONNECTION_MARKER
                     if read_connection(profile) == connection:
                         marker.unlink(missing_ok=True)
+            raise
+
+    async def detail(self, service, owner, card, *, deadline=None):
+        settings = self.browser_settings(owner)
+        profile = profile_path(settings)
+        with self._lock:
+            connection = require_connection(settings)
+            trace_fields(boss_operation_id=connection)
+        try:
+            return await service.detail(card, browser_settings=settings, connection_id=connection, deadline=deadline)
+        except AppError as exc:
+            if exc.code in AUTH_ERRORS:
+                with self._lock:
+                    if read_connection(profile) == connection:
+                        (profile / CONNECTION_MARKER).unlink(missing_ok=True)
             raise
 
     def status(self, owner):
@@ -155,6 +173,9 @@ class BossConnections:
         try:
             with open_page(settings) as page:
                 jobs = self._verify(page, target, login)
+                if jobs and not login.cancel.is_set():
+                    login.warnings = enrich_job_details(page, BossJobService._filter(jobs, login.query),
+                                                       time.monotonic() + settings.boss_timeout_seconds, login.cancel)
         except AppError as exc:
             error = (exc.code, exc.message)
         except Exception:

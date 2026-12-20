@@ -10,7 +10,7 @@ from urllib.parse import urlencode, urlsplit
 
 from app.core.errors import AppError
 from app.schemas.jobs import BossSearchInput, JobSearchResult
-from app.services.boss_parser import blocked_page, parse_detail_requirements, parse_job_cards
+from app.services.boss_parser import blocked_page, parse_job_cards, parse_job_description
 from app.services.boss_session import restore_session_storage
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -51,9 +51,10 @@ def access_error():
 
 
 class BossJobService:
-    def __init__(self, settings, collector=None):
+    def __init__(self, settings, collector=None, detail_collector=None):
         self.settings = settings
         self.collector = collector or (self._drission_collect if settings.boss_collector == "drission" else self._browser_collect)
+        self.detail_collector = detail_collector or (self._drission_detail if collector is None and settings.boss_collector == "drission" else None)
         self._cache = {}
         self._gate = Lock()
 
@@ -93,6 +94,33 @@ class BossJobService:
                 self._cache.pop(next(iter(self._cache)))
             self._cache[key] = (time.monotonic(), deepcopy(result))
         return result
+
+    async def detail(self, card, *, browser_settings=None, connection_id=None, deadline=None):
+        if card.job_description:
+            return card.job_description
+        if browser_settings is None and self.detail_collector is None:
+            raise AppError(502, "BOSS_DETAIL_UNAVAILABLE", "当前采集服务无法读取职位详情。")
+        now = time.monotonic()
+        stop_at = min(now + self.settings.boss_timeout_seconds, deadline if deadline is not None else float("inf"))
+        if stop_at - now <= 4:
+            raise AppError(504, "BOSS_DETAIL_TIMEOUT", "获取职位描述的时间不足。")
+        if not self._gate.acquire(blocking=False):
+            raise AppError(429, "BOSS_BUSY", "另一个招聘查询正在进行，请稍后重试。")
+
+        def collect():
+            try:
+                if browser_settings is not None:
+                    from app.services.boss_drission import collect_job_detail
+                    return collect_job_detail(browser_settings, card, stop_at, connection_id)
+                return self.detail_collector(card, stop_at)
+            finally:
+                self._gate.release()
+
+        try:
+            async with asyncio.timeout(stop_at - now):
+                return await asyncio.to_thread(collect)
+        except TimeoutError:
+            raise AppError(504, "BOSS_DETAIL_TIMEOUT", "职位详情读取超时。") from None
 
     def result(self, query, jobs, warnings):
         cards = self._filter(jobs, query)
@@ -134,6 +162,10 @@ class BossJobService:
     def _drission_collect(self, query, deadline):
         from app.services.boss_drission import collect_jobs
         return collect_jobs(self.settings, query, deadline)
+
+    def _drission_detail(self, card, deadline):
+        from app.services.boss_drission import collect_job_detail
+        return collect_job_detail(self.settings, card, deadline)
 
     def _browser_collect(self, query, deadline):
         from playwright.sync_api import Error, TimeoutError as BrowserTimeout, sync_playwright
@@ -196,9 +228,10 @@ class BossJobService:
                             if (detail and detail.status in {401, 403, 429}) or blocked_page(page.url, detail_html):
                                 warnings.append("职位详情需要验证，要求仅展示列表中可见的内容。")
                                 break
-                            requirements = parse_detail_requirements(detail_html)
-                            if requirements:
-                                job.requirements = requirements
+                            description = parse_job_description(detail_html)
+                            if description:
+                                job.job_description = description
+                                job.requirements = description[:750]
                         except BrowserTimeout:
                             warnings.append("部分职位详情加载超时，要求仅展示列表摘要。")
                             break

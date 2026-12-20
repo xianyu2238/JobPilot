@@ -33,4 +33,5 @@ def analysis(analysis_id: str, request: Request):
 def rerun(analysis_id: str, request: Request):
     old = request.state.history.analysis(analysis_id)
     return MatchService(store(request), request.app.state.model).analyze(old["resume_id"], old["description"],
-        general_role=old["basis"] == "role", target_basis=old["basis"], target_label=old["title"], source_url=old["source_url"])
+        general_role=old["basis"] == "role", target_basis=old["basis"], target_label=old["title"], source_url=old["source_url"],
+        advice_kind=old["result"].get("advice_kind", "both"))

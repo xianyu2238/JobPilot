@@ -57,9 +57,17 @@ def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persist
     packet = SimpleNamespace(url="https://www.zhipin.com/wapi/zpgeek/search/joblist.json",
                              response=SimpleNamespace(body=response_body()))
     listen = SimpleNamespace(start=lambda _: None, wait=lambda **_: packet, stop=lambda: None)
-    page = SimpleNamespace(listen=listen, get=lambda target, **_: targets.append(target),
-                           url="https://www.zhipin.com/web/geek/jobs",
+    page = SimpleNamespace(listen=listen, url="https://www.zhipin.com/web/geek/jobs",
                            html="<header><button>退出登录</button></header>")
+
+    def navigate(target, **_):
+        targets.append(target)
+        page.url = target
+        page.html = ('<div class="job-sec-text">负责 Python 接口开发。</div>' if "/job_detail/" in target
+                     else "<header><button>退出登录</button></header>")
+        return True
+
+    page.get = navigate
 
     @contextmanager
     def open_browser(settings):
@@ -111,7 +119,8 @@ def test_boss_connection_resumes_saved_query_and_keeps_accounts_isolated(persist
         assert first.post(resume, json=query).json() == result.json()
         detail = first.get(f"/api/history/sessions/{session_id}").json()
         assert [message["role"] for message in detail["messages"]] == ["user", "assistant", "assistant"]
-        assert len(targets) == 2
+        assert len(targets) == 5
+        assert all(card["job_description"] == "负责 Python 接口开发。" for card in result.json()["job_cards"])
 
         def repeat_old_prompt(body):
             assert "后端确认当前账号已连接" in body["messages"][0]["content"]

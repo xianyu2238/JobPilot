@@ -49,7 +49,7 @@ def test_analysis_keeps_only_advice_with_verified_evidence(settings, invalid):
         advice = data["resume_suggestions"][0]
         advice["action"] = "unsupported action"
         if invalid in {"jd", "both"}:
-            advice["jd_quote"] = "invented requirement"
+            advice["jd_source_id"] = "invented requirement"
         if invalid in {"resume", "both"}:
             advice["source_ids"] = ["invented source"]
         result["choices"][0]["message"]["content"] = json.dumps(data)

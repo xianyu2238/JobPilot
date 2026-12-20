@@ -6,9 +6,10 @@ from urllib.parse import urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 
-from app.schemas.jobs import JobCard, canonical_job_url
+from app.schemas.jobs import JobCard, MAX_JOB_DESCRIPTION, canonical_job_url
 
 CARD_SELECTOR = ".job-card-wrapper, .job-card-box"
+DETAIL_SELECTOR = ".job-sec-text, .job-detail-section .text, .job-detail .text"
 
 
 def text(node, selectors, default="", limit=800):
@@ -59,8 +60,16 @@ def parse_job_cards(html: str) -> list[JobCard]:
 
 
 def parse_detail_requirements(html: str) -> str:
-    soup = BeautifulSoup(html, "html.parser")
-    return text(soup, [".job-sec-text", ".job-detail-section .text", ".job-detail .text"], limit=750)
+    return parse_job_description(html)[:750]
+
+
+def parse_job_description(html: str) -> str:
+    node = BeautifulSoup(html, "html.parser").select_one(DETAIL_SELECTOR)
+    if node is None:
+        return ""
+    for hidden in node.select("script, style, [hidden], [aria-hidden='true']"):
+        hidden.decompose()
+    return node.get_text("\n", strip=True)[:MAX_JOB_DESCRIPTION].strip()
 
 
 def blocked_page(url: str, html: str) -> bool:

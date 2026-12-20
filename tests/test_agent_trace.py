@@ -244,11 +244,10 @@ def test_trace_records_model_retry_and_skipped_reference(settings, monkeypatch):
         "overview": "Sensitive model output",
         "resume_suggestions": [{
             "priority": "高", "target": "项目经历", "reason": "说明实际职责", "action": "补充接口说明",
-            "source_ids": [], "jd_quote": "Python",
-        }],
-        "learning_suggestions": [{
-            "priority": "高", "topic": "练习", "task": "完成练习", "deliverable": "结果",
-            "jd_quote": "This quotation does not appear in the job.",
+            "source_ids": [], "jd_source_id": "j1",
+        }, {
+            "priority": "高", "target": "项目经历", "reason": "说明实际职责", "action": "补充接口说明",
+            "source_ids": [], "jd_source_id": "j999",
         }],
     }
 
@@ -271,7 +270,7 @@ def test_trace_records_model_retry_and_skipped_reference(settings, monkeypatch):
         })
         assert result.status_code == 200
         assert result.json()["tool_steps"][1]["status"] == "success"
-        assert result.json()["advice_results"][0]["resume_suggestions"][0]["jd_quote"] == "Python"
+        assert "Python" in result.json()["advice_results"][0]["resume_suggestions"][0]["jd_quote"]
     spans = exporter.get_finished_spans()
     assert {span.name for span in spans if span.attributes.get(PREFIX + "specialist")} == {
         "agent.job_search_agent", "agent.career_agent",
@@ -292,14 +291,15 @@ def test_trace_records_model_retry_and_skipped_reference(settings, monkeypatch):
     assert attempts[0].attributes["langfuse.observation.level"] == "ERROR"
     assert "json_parse" in attempts[0].attributes["langfuse.observation.status_message"]
     detailed_error = next(span for span in spans if span.name == "error_trace"
-                          and span.attributes.get(PREFIX + "error_code") == "UNSUPPORTED_JD_QUOTE")
+                          and span.attributes.get(PREFIX + "error_code") == "UNKNOWN_JD_SOURCE_ID")
     assert detailed_error.parent.span_id == attempts[1].parent.span_id
-    assert detailed_error.attributes[PREFIX + "field_path"] == "learning_suggestions[0].jd_quote"
+    assert detailed_error.attributes[PREFIX + "field_path"] == "resume_suggestions[1].jd_source_id"
     assert detailed_error.attributes[PREFIX + "resolution"] == "suggestion_skipped"
     evidence = next(span for span in spans if span.name == "state_changes"
                     and span.attributes[PREFIX + "stage"] == "advice_evidence")
     assert evidence.attributes[PREFIX + "kept_resume_suggestions"] == 1
-    assert evidence.attributes[PREFIX + "skipped_learning_suggestions"] == 1
+    assert evidence.attributes[PREFIX + "skipped_resume_suggestions"] == 1
+    assert evidence.attributes[PREFIX + "skipped_learning_suggestions"] == 0
     reference = next(span for span in spans if span.name == "state_changes"
                      and span.attributes[PREFIX + "stage"] == "job_reference")
     assert reference.attributes[PREFIX + "job_index"] == 2
@@ -352,7 +352,7 @@ def test_plan_and_specialist_content_records_actual_dependencies(request, monkey
     career = next(span for span in spans if span.name == "agent.career_agent")
     career_input = json.loads(career.attributes["langfuse.observation.input"])
     assert career_input["resume_id"] == resume_id
-    assert response.json()["job_cards"][1]["company"] in career_input["jd_text"]
+    assert career_input["jd_text"] == response.json()["job_cards"][1]["job_description"]
     assert career_input["resume"]["projects"][0]["title"] == "题库助手"
     career_output = json.loads(career.attributes["langfuse.observation.output"])
     assert career_output["status"] == "success" and career_output["action"] == "suggest_resume_changes"

@@ -106,6 +106,7 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
                 resumed, pending = await continue_after_search(
                     checkpoint, search, cards, steps[0], store=owner_store, model=app.model,
                     settings=app.settings, database=app.database, user_id=user.id if user else None, deadline=deadline,
+                    boss_service=boss_jobs(request),
                 )
             answer = resumed["answer"]
             recovered.pop("pending_plan", None)

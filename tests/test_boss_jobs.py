@@ -26,7 +26,10 @@ def card_html(index=1, city="上海", internship=False):
 
 
 def sample_jobs(count=4, city="上海", internship=False):
-    return parse_job_cards("<ul>" + "".join(card_html(i, city, internship) for i in range(count)) + "</ul>")
+    jobs = parse_job_cards("<ul>" + "".join(card_html(i, city, internship) for i in range(count)) + "</ul>")
+    for index, job in enumerate(jobs):
+        job.job_description = f"岗位职责：负责第{index + 1}个项目的 Python 后端接口开发和 SQL 数据处理。\n任职要求：掌握 Redis 与接口测试。"
+    return jobs
 
 
 def test_parser_extracts_source_fields_and_deduplicates():

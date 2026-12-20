@@ -13,14 +13,25 @@ from app.services.resume_service import ResumeService
 
 class CareerAgent(ToolAgent):
     def __init__(self, store, model, resume_id, revision, *, get_jobs, jd_context,
-                 user_materials, deadline, **execution):
+                 user_materials, deadline, get_job_detail=None, **execution):
+        self.combine_advice = False
         tools = [make_read_resume(store, resume_id, revision)]
         if model is not None:
             tools.extend(make_advice_tools(
                 store, model, resume_id, revision, get_jobs=get_jobs, jd_context=jd_context,
-                user_materials=user_materials, deadline=deadline,
+                user_materials=user_materials, deadline=deadline, combine_advice=lambda: self.combine_advice,
+                get_job_detail=get_job_detail,
             ))
         super().__init__("career_agent", tools, **execution)
+
+    def set_advice_batch(self, calls):
+        resume = [call for call in calls if call["name"] == "suggest_resume_changes"]
+        learning = [call for call in calls if call["name"] == "create_learning_plan"]
+        self.combine_advice = (
+            len(resume) == len(learning) == 1
+            and resume[0]["args"] == learning[0]["args"]
+            and resume[0].get("depends_on") == learning[0].get("depends_on")
+        )
 
     @staticmethod
     def prepare_resume(settings, model, repository, ocr, content, filename, recognition_mode,

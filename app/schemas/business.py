@@ -160,7 +160,7 @@ class DraftEditAdvice(Schema):
     reason: str = Field(min_length=1, max_length=600)
     action: str = Field(min_length=1, max_length=1000)
     source_ids: list[str] = Field(default_factory=list, max_length=4)
-    jd_quote: str = Field(min_length=1, max_length=1000)
+    jd_source_id: str = Field(min_length=1, max_length=64)
 
 
 class EditAdvice(Schema):
@@ -172,19 +172,39 @@ class EditAdvice(Schema):
     jd_quote: str | None
 
 
-class LearningAdvice(Schema):
+class LearningTask(Schema):
     priority: Literal["高", "中", "低"]
     topic: str = Field(min_length=1, max_length=100)
     task: str = Field(min_length=1, max_length=1000)
     deliverable: str = Field(min_length=1, max_length=600)
+
+
+class LearningAdvice(LearningTask):
     jd_quote: str = Field(min_length=1, max_length=1000)
 
 
-class MatchDraft(Schema):
+class DraftLearningAdvice(LearningTask):
+    jd_source_id: str = Field(min_length=1, max_length=64)
+
+
+AdviceKind = Literal["resume", "learning", "both"]
+
+
+class AdviceDraft(Schema):
     overview: str = Field(min_length=1, max_length=1200)
-    resume_suggestions: list[DraftEditAdvice] = Field(min_length=1, max_length=10)
-    learning_suggestions: list[LearningAdvice] = Field(default_factory=list, max_length=10)
     warnings: list[str] = Field(default_factory=list, max_length=20)
+
+
+class ResumeAdviceDraft(AdviceDraft):
+    resume_suggestions: list[DraftEditAdvice] = Field(default_factory=list, max_length=10)
+
+
+class LearningPlanDraft(AdviceDraft):
+    learning_suggestions: list[DraftLearningAdvice] = Field(default_factory=list, max_length=10)
+
+
+class MatchDraft(ResumeAdviceDraft, LearningPlanDraft):
+    pass
 
 
 class MatchResponse(Schema):

@@ -20,15 +20,15 @@ from filelock import FileLock, Timeout as LockTimeout
 
 from app.core.errors import AppError
 from app.core.telemetry import record_error, trace_reference
-from app.schemas.jobs import JobCard
-from app.services.boss_parser import blocked_page
+from app.schemas.jobs import JobCard, MAX_JOB_DESCRIPTION, canonical_job_url
+from app.services.boss_parser import DETAIL_SELECTOR, blocked_page, parse_job_description
 
 ROOT = Path(__file__).resolve().parents[2]
 LIST_RESPONSE = "wapi/zpgeek/search/joblist"
 CONNECTION_MARKER = ".jobpilot_connection"
 LOGIN_EXPIRED = "BOSS 直聘登录已过期，请重新连接后继续查询。"
 LOGIN_UNCONFIRMED = "未能读取 BOSS 直聘岗位信息，登录可能已过期，请重新连接后继续查询。"
-LIST_WARNING = "岗位要求来自搜索列表的技能与标签，未请求完整职位详情。"
+LIST_WARNING = "部分岗位仅获得搜索列表摘要，尚未取得职位描述。"
 logger = logging.getLogger("jobpilot.boss_drission")
 
 
@@ -304,8 +304,66 @@ def collect_more(page, query, jobs, body, deadline, cancel=None):
     return jobs
 
 
+def read_job_description(page, job, deadline):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0 or page.get(job.source_url, retry=0, timeout=min(5, remaining)) is False:
+        raise AppError(504, "BOSS_DETAIL_TIMEOUT", "职位详情加载超时。")
+    while (remaining := deadline - time.monotonic()) > 0:
+        html = page.html
+        if blocked_page(page.url, html):
+            if any(part in urlsplit(page.url).path.casefold() for part in ("/security", "/verify")):
+                raise AppError(503, "BOSS_VERIFICATION_REQUIRED", "职位详情需要网站验证，请重新连接 BOSS 直聘。")
+            raise AppError(409, "BOSS_LOGIN_REQUIRED", "职位详情需要登录，请重新连接 BOSS 直聘。")
+        try:
+            current = canonical_job_url(page.url)
+        except ValueError:
+            current = None
+        if current == job.source_url:
+            # Read the rendered text so invisible markup from the page does not enter the JD.
+            if hasattr(page, "run_js"):
+                description = page.run_js(f"return document.querySelector({json.dumps(DETAIL_SELECTOR)})?.innerText || '';",
+                                          timeout=min(1, remaining))
+            else:
+                description = parse_job_description(html)
+            if isinstance(description, str) and description.strip():
+                return description.strip()[:MAX_JOB_DESCRIPTION]
+        time.sleep(min(.2, remaining))
+    raise AppError(502, "BOSS_DETAIL_UNAVAILABLE", "未能读取该职位的描述，请打开原职位核对。")
+
+
+def enrich_job_details(page, cards, deadline, cancel=None):
+    reason = None
+    for card in cards:
+        if card.job_description:
+            continue
+        if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline - 4:
+            reason = "详情采集时间不足。"
+            break
+        try:
+            card.job_description = read_job_description(page, card, min(deadline - 4, time.monotonic() + 7))
+        except AppError as exc:
+            reason = exc.message
+            if exc.code in {"BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED", "BOSS_DETAIL_TIMEOUT"}:
+                break
+        except Exception:
+            reason = "职位详情页面读取失败。"
+            break
+    missing = sum(not card.job_description for card in cards)
+    return [f"已获取 {len(cards) - missing}/{len(cards)} 条职位描述。{LIST_WARNING}{reason or ''}"] if missing else []
+
+
+def collect_job_detail(settings, card, deadline, connection_id=None):
+    try:
+        with open_page(settings, connection_id) as page:
+            return read_job_description(page, card, deadline - 3)
+    except AppError:
+        raise
+    except Exception:
+        raise AppError(502, "BOSS_DETAIL_UNAVAILABLE", "职位详情读取失败，请检查浏览器和登录状态。") from None
+
+
 def collect_jobs(settings, query, deadline, connection_id=None):
-    from app.services.boss_service import search_url
+    from app.services.boss_service import BossJobService, search_url
 
     try:
         with (open_page(settings, connection_id) if connection_id else open_page(settings)) as page:
@@ -322,7 +380,7 @@ def collect_jobs(settings, query, deadline, connection_id=None):
                     jobs = parse_job_response(packet.response.body)
                     if connection_id:
                         check_search_access(page, jobs)
-                    return collect_more(page, query, jobs, packet.response.body, deadline), [LIST_WARNING]
+                    jobs = collect_more(page, query, jobs, packet.response.body, deadline)
                 except AppError as exc:
                     if connection_id and exc.code in {"BOSS_RESPONSE_INVALID", "BOSS_TIMEOUT"}:
                         if login_prompt_visible(page):
@@ -332,6 +390,8 @@ def collect_jobs(settings, query, deadline, connection_id=None):
                     raise
             finally:
                 page.listen.stop()
+            warnings = enrich_job_details(page, BossJobService._filter(jobs, query), deadline)
+            return jobs, warnings
     except AppError:
         raise
     except Exception:
