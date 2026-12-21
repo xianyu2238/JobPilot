@@ -500,9 +500,16 @@ def test_chat_launches_interview_window_and_labels_followups(persistent_app, mon
         account(client)
         resume_id, _ = save_resume(client)
 
-        def backend(base, method, path, **kwargs):
+        def backend(base, method, path, *, on_event=None, **kwargs):
+            if on_event is not None:
+                kwargs["headers"] = {**kwargs.get("headers", {}), "Accept": "text/event-stream"}
             response = client.request(method, path, **kwargs)
             assert response.is_success, response.text
+            if on_event is not None:
+                from frontend.api_client import read_agent_events
+                event, data = read_agent_events(response, on_event)
+                assert event == "done", data
+                return data["result"]
             return response.json()
 
         monkeypatch.setattr(chat, "request", backend)

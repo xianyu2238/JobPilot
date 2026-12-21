@@ -9,6 +9,7 @@ from starlette.concurrency import run_in_threadpool
 from app.agents.interview_graph import build_interview_graph
 from app.agents.results import failure_result, result_from_message, success_result, tool_response
 from app.agents.specialist import ToolAgent
+from app.core.agent_stream import emit_from_thread, progress, run_stream_worker, streaming
 from app.core.errors import AppError
 from app.core.telemetry import observe, set_fields, span_error, trace_content
 from app.schemas.agent_result import KnowledgeSearchResult
@@ -59,7 +60,13 @@ class InterviewCoachAgent(ToolAgent):
                     trace_content(observation, output_data=result)
                     return tool_response(result)
                 if sources:
-                    answer, sources = await run_in_threadpool(answer_knowledge, model, query, sources, deadline)
+                    await progress("knowledge", "正在根据检索资料生成回答")
+                    if streaming():
+                        answer, sources = await run_stream_worker(answer_knowledge, model, query, sources, deadline,
+                                                                  on_event=emit_from_thread)
+                    else:
+                        answer, sources = await run_in_threadpool(answer_knowledge, model, query, sources, deadline)
+                    await progress("knowledge", "知识库资料整理完成", "completed")
                     summary = f"找到 {len(sources)} 个参考来源"
                 else:
                     answer = EMPTY_MESSAGES[status]

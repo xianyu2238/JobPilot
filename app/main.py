@@ -21,6 +21,7 @@ from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.llm import ModelClient
 from app.core.agent_model import AgentModel
+from app.core.agent_stream import wants_agent_stream
 from app.agents.intent import IntentRouter
 from app.repositories.agent_memory import AgentMemory
 from app.core.logging import configure_logging
@@ -151,7 +152,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def request_context(request: Request, call_next):
         request.state.request_id = uuid4().hex
         name = agent_trace_name(request.method, request.url.path) if tracer else None
-        if not name:
+        # Streamed requests own their trace until the terminal event is produced.
+        if not name or wants_agent_stream(request):
             return await handle_request(request, call_next)
         with trace_request(tracer, settings, name, request.state.request_id) as root:
             response = await handle_request(request, call_next)

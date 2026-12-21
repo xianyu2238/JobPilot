@@ -3,6 +3,7 @@
 import streamlit as st
 
 from frontend.api_client import APIError, request
+from frontend.agent_stream import stream_reply
 from frontend.agent_trace import render_trace_link
 from frontend.job_cards import render_job_cards
 from frontend.advice_results import render_advice_results
@@ -170,6 +171,8 @@ def render_agent_chat(base):
     if message and message.strip():
         text = message.strip()
         state.agent_messages.append({"role": "user", "content": text})
+        with st.chat_message("user"):
+            st.markdown(text)
         payload = {"message": text, "knowledge_topic": topic}
         if resume and resume["resume_id"] and not state.get("editor_dirty"):
             payload["resume_id"] = resume["resume_id"]
@@ -190,8 +193,8 @@ def render_agent_chat(base):
         if state.get("agent_session_id"):
             payload["session_id"] = state.agent_session_id
         try:
-            with st.spinner("助手正在查看问题并选择工具…"):
-                response = request(base, "POST", "/api/agent/chat", json=payload)
+            with st.chat_message("assistant"):
+                response = stream_reply(request, base, "/api/agent/chat", payload)
             state.agent_session_id = response["session_id"]
             state.agent_messages.append({"role": "assistant", "content": response["answer"],
                                          "tool_steps": response["tool_steps"],

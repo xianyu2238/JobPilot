@@ -1,14 +1,17 @@
 """Two read-only advice tools reusing validated matching and current profile data."""
 
 import asyncio
+from functools import partial
 import json
 import logging
 import time
+from uuid import uuid4
 
 from langchain_core.tools import tool
 
 from app.agents.results import failure_result, success_result, tool_response
 from app.agents.tools import require_resume
+from app.core.agent_stream import emit, emit_from_thread, run_stream_worker, streaming
 from app.core.errors import AppError
 from app.core.telemetry import record_error, state_change, trace_content
 from app.schemas.advice import AdviceInput, AdviceResult
@@ -23,6 +26,25 @@ logger = logging.getLogger("jobpilot.advice_tools")
 def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context, user_materials, deadline, combine_advice, get_job_detail=None):
     tasks = {}
     detail_tasks = {}
+
+    async def run_analysis(analyze, preview_key, resume, label, basis, source_url):
+        if preview_key is None:
+            return await asyncio.to_thread(analyze)
+
+        def publish(edits, learning):
+            results = []
+            for kind, items in (("resume", edits), ("learning", learning)):
+                if items:
+                    result = AdviceResult(
+                        kind=kind, resume_id=resume.resume_id, resume_revision=resume.revision,
+                        target=label, basis=basis, overview="正在生成并核对建议…", source_url=source_url,
+                        resume_suggestions=edits if kind == "resume" else [],
+                        learning_suggestions=learning if kind == "learning" else [],
+                    )
+                    results.append(result.model_dump(mode="json"))
+            emit_from_thread("advice", key=preview_key, results=results)
+
+        return await run_stream_worker(analyze, on_advice=publish)
 
     async def target(body):
         choices = bool(body.jd_text) + (body.job_index is not None) + bool(body.target_role)
@@ -59,6 +81,7 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
     async def generate(kind, jd_text="", job_index=None, target_role=""):
         started = time.monotonic()
         action = "suggest_resume_changes" if kind == "resume" else "create_learning_plan"
+        preview_key = None
         try:
             body = AdviceInput(jd_text=jd_text, job_index=job_index, target_role=target_role)
             resume = require_resume(store, resume_id, revision)
@@ -74,12 +97,16 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
                          resume_revision=resume.revision, target_basis=basis)
             key = (resume.revision, description, basis, analysis_kind)
             if key not in tasks:
-                tasks[key] = asyncio.create_task(asyncio.to_thread(
+                preview_key = uuid4().hex if streaming() else None
+                analyze = partial(
                     MatchService(store, model).analyze, resume_id, description, resume.revision,
                     deadline=deadline, general_role=basis == "role",
                     target_basis=basis, target_label=label, source_url=source_url, advice_kind=analysis_kind,
-                ))
-            analysis = await tasks[key]
+                )
+                tasks[key] = (asyncio.create_task(run_analysis(analyze, preview_key, resume, label, basis, source_url)),
+                              preview_key)
+            task, preview_key = tasks[key]
+            analysis = await task
             require_resume(store, resume_id, resume.revision)
             notes = list(analysis.warnings)
             if basis == "role":
@@ -99,8 +126,12 @@ def make_advice_tools(store, model, resume_id, revision, *, get_jobs, jd_context
                        if advice.resume_suggestions or advice.learning_suggestions else f"本次没有足够依据生成{advice_label}。")
             return tool_response(success_result(action, advice, summary, warnings=notes, started=started))
         except AppError as exc:
+            if preview_key is not None:
+                await emit("advice", key=preview_key, results=[])
             return tool_response(failure_result(action, exc.code, exc.message, started=started, http_status=exc.status))
         except Exception as exc:
+            if preview_key is not None:
+                await emit("advice", key=preview_key, results=[])
             record_error("ADVICE_FAILED", stage="advice_tool", exception=exc, unexpected=True)
             logger.error("advice_tool_failed kind=%s", kind)
             return tool_response(failure_result(action, "ADVICE_FAILED", "建议生成失败，请核对已保存的个人信息和目标岗位后重试。", started=started))

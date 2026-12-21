@@ -7,6 +7,7 @@ import re
 import time
 from typing import TypedDict
 
+import anyio
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.graph import END, START, StateGraph
@@ -23,6 +24,7 @@ from app.agents.interview_coach_agent import InterviewCoachAgent, knowledge_quer
 from app.agents.interview_entry import interview_offer, prepare_interview_offer
 from app.agents.state import AgentState
 from app.agents.tools import require_resume
+from app.core.agent_stream import answer_preview, emit, progress
 from app.core.errors import AppError
 from app.core.telemetry import (
     BOSS_SEARCH_SKIPPED, corrected, deviation, finish_agent, observe, record_error, set_fields, span_error, state_change,
@@ -39,6 +41,7 @@ from app.services.context_memory import session_facts
 
 logger = logging.getLogger("jobpilot.agent")
 PROFILE_TOOLS = {"read_resume", "suggest_resume_changes", "create_learning_plan"}
+TOOL_LABELS = {tool: LABELS[intent] for intent, tool in TOOLS.items()}
 BOSS_CONNECTION_PROMPT = re.compile(r"(?:请(?:先|重新)?|需要(?:先|重新)?)[^。！？\n]{0,12}(?:连接|登录)[\s「“]*BOSS", re.I)
 BOSS_AUTH_CODES = {"BOSS_CONNECT_REQUIRED", "BOSS_LOGIN_REQUIRED", "BOSS_VERIFICATION_REQUIRED"}
 RECALL = re.compile(r"^(?:请|帮我|给我|我想)*\s*(?:回顾|找回|查询|看看|查看|总结).{0,28}(?:上次|以前|之前|历史|过去|以往|历次).{0,50}(?:面试|任务|岗位|简历分析|复盘)", re.S)
@@ -104,9 +107,14 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
         set_fields(observation, requires_resume_tool=require_tool)
         # A required personal-data refresh must call read_resume, not a search tool.
         offered = [schema for schema in schemas if schema["function"]["name"] in PROFILE_TOOLS] if require_tool else schemas
+        await progress("model", "正在生成回答" if state["tool_call_count"] else "正在理解请求并选择工具")
+        # Resume-backed results must pass the final version check before being published.
+        checked_profile = any(step["tool"] in PROFILE_TOOLS and step["status"] == "success" for step in state["tool_steps"])
         try:
-            reply = await model.chat([SystemMessage(content=system)] + state["messages"], offered, state["deadline"], require_tool)
+            with answer_preview(not require_tool and not checked_profile):
+                reply = await model.chat([SystemMessage(content=system)] + state["messages"], offered, state["deadline"], require_tool)
         except AppError as exc:
+            await emit("reset")
             deviation("tool_selection" if exc.code == "LLM_TOOL_CALL_REQUIRED" else "model", exc.code)
             if not state["job_cards"] and not state["advice_results"]:
                 raise
@@ -124,6 +132,7 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
             raise AppError(502, "LLM_TOOL_CALL_REQUIRED", "模型未按要求读取简历，已停止未经核对的回答，请重试。")
         if (boss_connected and state["tool_call_count"] == 0 and not reply.tool_calls
                 and isinstance(reply.content, str) and BOSS_CONNECTION_PROMPT.search(reply.content)):
+            await emit("reset")
             if intent_hint == "job_search":
                 args, missing = job_arguments(state["messages"][-1].content)
                 args = {**{key: memory_defaults[key] for key in BossSearchInput.model_fields if key in memory_defaults}, **args}
@@ -137,6 +146,7 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
                     ])]}
                 return {"messages": [AIMessage(content=f"BOSS 直聘已连接。{missing}")]}
             return {"messages": [AIMessage(content="BOSS 直聘已连接，可以继续查询岗位。")]}
+        await progress("model", "已选择工具" if reply.tool_calls else "回答生成完成", "completed")
         return {"messages": [reply]}
 
     def route_agent(state):
@@ -146,6 +156,8 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
         return "limit" if state["tool_call_count"] + len(calls) > max_calls else "dispatch_specialists"
 
     async def delegate(call):
+        key, label = "tool:" + call["id"], TOOL_LABELS.get(call["name"], "工具调用")
+        await progress(key, label)
         specialist = owners.get(call["name"])
         if specialist is None:
             return tool_message(failure_result(call["name"], "TOOL_INVALID", INVALID_TOOL), call["id"])
@@ -185,6 +197,8 @@ def build_conversation_graph(model, store, resume_id, revision, jd_text, max_cal
             boss_query = None
             result = result_from_message(message)
             ok = result.status == "success"
+            await progress("tool:" + message.tool_call_id, TOOL_LABELS.get(message.name, "工具调用"),
+                           "completed" if ok else "failed")
             if message.name == "search_boss_jobs":
                 searched = True
                 if ok:
@@ -296,6 +310,7 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
     empty_result = {"tool_steps": [], "job_cards": [], "job_search_performed": False, "advice_results": []}
 
     async def classify(_state):
+        await progress("intent", "识别求职意图")
         with observe("agent.intent") as observation:
             trace_content(observation, input_data={
                 "message": human.content, "last_intent": last_kind, "job_filter_reply": job_filter,
@@ -305,6 +320,7 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
             if offer is not None:
                 set_fields(observation, intents="mock_interview", signals="explicit_request")
                 trace_content(observation, output_data={"intent": "mock_interview", "interview_offer": offer})
+                await progress("intent", "已识别模拟面试请求", "completed")
                 return {"interview_offer": offer, "matches": [], "tasks": [], "scope": KnowledgeScope(topic=offer.topic)}
             if body.knowledge_scope is not None:
                 matches = [IntentMatch("knowledge", human.content, ("指定范围",))]
@@ -316,6 +332,7 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
             set_fields(observation, intents=",".join(match.intent for match in matches),
                        signals=",".join(sorted({signal for match in matches for signal in match.signals})))
             trace_content(observation, output_data={"matches": matches})
+        await progress("intent", "意图识别完成", "completed")
         uncertain = any("待澄清" in match.signals for match in matches)
         tasks = make_plan(matches, body, human.content) if not uncertain else []
         for task in tasks:
@@ -384,8 +401,11 @@ def build_main_graph(body, settings, model, store, revision, history, human, dea
         probe = state["knowledge_route"] == "probe"
         coach = InterviewCoachAgent(database, settings, user_id, scope, deadline,
                                     model=analysis_model or ModelClient(settings), probe=probe)
+        await progress("knowledge", "检索知识库并整理参考资料")
         result = await coach.retrieve(query)
         sources = result.data.sources if result.status == "success" else []
+        await progress("knowledge", "知识库检索完成" if sources else "知识库检索结束",
+                       "completed" if result.status == "success" else "failed")
         answer = result.data.answer if result.status == "success" else result.message
         if probe and not sources:
             return {"used_knowledge": False}
@@ -458,6 +478,7 @@ async def chat(body, settings, model, store, sessions, boss_service=None, analys
     session_id, history, reset = await run_in_threadpool(sessions.begin, body.session_id, context)
     committed = None
     try:
+        await progress("prepare", "对话上下文已准备", "completed")
         human = HumanMessage(content=hide_contacts(body.message))
         deadline = time.monotonic() + settings.agent_timeout_seconds
         matches = []
@@ -559,6 +580,7 @@ async def chat(body, settings, model, store, sessions, boss_service=None, analys
                 matches, tasks, scope = turn["matches"], turn["tasks"], turn["scope"]
                 used_knowledge = turn.get("used_knowledge", False)
                 sources, plan = turn.get("sources", []), turn.get("plan", [])
+        await progress("save", "校验结果并保存对话")
         if used_knowledge:
             human.additional_kwargs["knowledge_scope"] = scope.model_dump()
         if any(match.intent == "job_search" for match in matches):
@@ -624,4 +646,5 @@ async def chat(body, settings, model, store, sessions, boss_service=None, analys
     except TimeoutError:
         raise AppError(504, "AGENT_TIMEOUT", "助手处理超时，已停止本轮执行，请稍后重试。") from None
     finally:
-        await run_in_threadpool(sessions.finish, session_id, context, committed)
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(sessions.finish, session_id, context, committed)

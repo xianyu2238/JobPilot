@@ -5,6 +5,7 @@ import re
 import time
 
 from pydantic import Field
+from pydantic_core import from_json
 
 from sqlalchemy import Float, and_, func, literal, select
 from sqlalchemy.orm import aliased
@@ -200,16 +201,49 @@ def validate_citations(draft, source_count):
         raise ValueError("Answer citations must refer to the supplied sources.")
 
 
-def answer_knowledge(model, query, sources, deadline):
+def answer_knowledge(model, query, sources, deadline, *, on_event=None, check_active=None):
     evidence = [
         {"number": index, "filename": source.filename, "section_path": source.section_path,
          "excerpt": source.excerpt, "section_context": source.parent_excerpt}
         for index, source in enumerate(sources, 1)
     ]
+    published = ""
+
+    def publish(text):
+        nonlocal published
+        if not text.startswith(published):
+            if published:
+                on_event("reset")
+            published = ""
+        if delta := text[len(published):]:
+            on_event("delta", text=delta)
+        published = text
+
+    def on_partial(raw):
+        if check_active is not None:
+            check_active()
+        if not raw:
+            publish("")  # A new model attempt invalidates the preceding preview.
+            return
+        try:
+            document = from_json(re.sub(r"^```(?:json)?\s*", "", raw.lstrip()), allow_partial="trailing-strings")
+        except ValueError:
+            return
+        text = document.get("answer") if isinstance(document, dict) else None
+        if not isinstance(text, str):
+            return
+        # Never emit half of a citation or an out-of-range reference number.
+        text = re.sub(r"【[0-9]*$", "", text)
+        if len(text) > 12000 or any(not 1 <= int(index) <= len(sources) for index in CITATION.findall(text)):
+            publish("")
+            return
+        publish(text)
+
     with observe("knowledge.answer", "chain") as span:
         payload = {"query": query, "sources": evidence}
         trace_content(span, input_data=payload)
         try:
+            options = {"on_partial": on_partial} if on_event is not None else {}
             draft = model.extract(
                 KnowledgeAnswerDraft,
                 "你是知识库问答助手。请直接回答用户问题，只依据提供的资料，"
@@ -220,7 +254,7 @@ def answer_knowledge(model, query, sources, deadline):
                 "如果资料不足以回答某些部分，明确说明局限，禁止补充资料没有支持的结论。",
                 json.dumps(payload, ensure_ascii=False),
                 deadline=deadline, sensitive=True, max_tokens=2500,
-                validate=lambda value: validate_citations(value, len(sources)),
+                validate=lambda value: validate_citations(value, len(sources)), **options,
             )
             cited = sorted({int(match) for match in CITATION.findall(draft.answer)})
             renumbered = {old: new for new, old in enumerate(cited, 1)}
@@ -229,5 +263,11 @@ def answer_knowledge(model, query, sources, deadline):
         except AppError as exc:
             set_fields(span, generation_fallback=exc.code)
             answer = "已检索到相关资料，本次暂未能生成完整回答。可以展开参考来源查看原文和上下文。"
+        if check_active is not None:
+            check_active()
+        if on_event is not None:
+            # Citation numbers can change once the final set of cited sources is known.
+            # Reconcile the preview with the validated, renumbered answer.
+            publish(answer)
         trace_content(span, output_data={"answer": answer, "sources": sources})
         return answer, sources

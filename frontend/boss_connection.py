@@ -6,6 +6,7 @@ from zoneinfo import ZoneInfo
 import streamlit as st
 
 from frontend.api_client import APIError, request
+from frontend.agent_stream import stream_reply
 from frontend.agent_trace import render_trace_link
 
 
@@ -31,8 +32,7 @@ def render_boss_connection(base, *, session_id=None, query=None, error_code=None
     state = st.session_state
 
     def resume():
-        with st.spinner("正在继续岗位查询和后续任务…"):
-            result = request(base, "POST", f"/api/agent/sessions/{session_id}/boss/resume", json=query)
+        result = stream_reply(request, base, f"/api/agent/sessions/{session_id}/boss/resume", query)
         state.agent_messages.append({
             "role": "assistant", "content": result["answer"], "tool_steps": result["tool_steps"],
             "job_cards": result.get("job_cards", []),

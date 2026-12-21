@@ -8,17 +8,78 @@ import httpx
 from langchain_core.messages import AIMessage, convert_to_openai_messages
 
 from app.agents.prompts import SYSTEM_PROMPT
+from app.core.agent_stream import EventParser, emit, preview, streaming
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.llm import first_completion_choice
 from app.core.telemetry import (
-    failed_output_preview, llm_content_enabled, llm_request_fields, model_failure,
+    failed_output_preview, llm_content_enabled, llm_request_fields, llm_response_fields, model_failure,
     observe, prompt_version, set_fields,
 )
 from app.services.context_memory import fit_chat_messages
 
 logger = logging.getLogger("jobpilot.agent_model")
 PROMPT_VERSION = prompt_version(SYSTEM_PROMPT)
+
+
+async def read_completion_stream(response, deadline, require_tool):
+    parser = EventParser()
+    content, calls = "", {}
+    finish_reason, usage, done = None, None, False
+    async for line in response.aiter_lines():
+        if time.monotonic() >= deadline:
+            raise AppError(504, "AGENT_TIMEOUT", "助手处理超时，请稍后重试。")
+        frame = parser.feed(line)
+        if frame is None:
+            continue
+        _, data = frame
+        if data == "[DONE]":
+            done = True
+            break
+        chunk = json.loads(data)
+        if not isinstance(chunk, dict):
+            raise ValueError("invalid completion chunk")
+        if chunk.get("error"):
+            raise AppError(502, "LLM_UPSTREAM_ERROR", "助手模型流式请求失败，请稍后重试。")
+        usage = chunk.get("usage") or usage
+        if not chunk.get("choices"):
+            continue
+        choice = chunk["choices"][0]
+        if not isinstance(choice, dict):
+            raise ValueError("invalid completion choice")
+        finish_reason = choice.get("finish_reason") or finish_reason
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict):
+            raise ValueError("invalid completion delta")
+        tool_chunks = delta.get("tool_calls") or []
+        if tool_chunks and not calls and content:
+            # A model can begin with prose and then decide to invoke a tool.
+            await emit("reset")
+        for fragment in tool_chunks:
+            if not isinstance(fragment, dict):
+                raise ValueError("invalid tool chunk")
+            index = fragment["index"]
+            if type(index) is not int or index < 0:
+                raise ValueError("invalid tool index")
+            call = calls.setdefault(index, {"id": "", "function": {"name": "", "arguments": ""}})
+            call["id"] += fragment.get("id") or ""
+            function = fragment.get("function") or {}
+            if not isinstance(function, dict):
+                raise ValueError("invalid tool function")
+            for field in ("name", "arguments"):
+                call["function"][field] += function.get(field) or ""
+        text = delta.get("content") or ""
+        if not isinstance(text, str) or len(content) + len(text) > 30000:
+            raise ValueError("invalid streamed content")
+        content += text
+        if text and not calls and not require_tool:
+            await preview(text)
+    if not done and finish_reason is None:
+        raise ValueError("incomplete model stream")
+    return {"usage": usage}, {
+        "finish_reason": finish_reason,
+        "message": {"content": content, "tool_calls": [calls[index] for index in sorted(calls)]},
+    }
 
 
 class AgentModel:
@@ -38,7 +99,7 @@ class AgentModel:
         body = {
             "model": settings.llm_model,
             "messages": bounded,
-            "tools": tools, "tool_choice": "required" if require_tool else "auto", "stream": False,
+            "tools": tools, "tool_choice": "required" if require_tool else "auto", "stream": streaming(),
             "max_tokens": settings.agent_output_tokens,
             "temperature": 0,
         }
@@ -60,20 +121,25 @@ class AgentModel:
                     transport=self.transport, proxy=settings.llm_proxy or None,
                     timeout=httpx.Timeout(min(remaining, settings.llm_timeout_seconds), connect=min(10, remaining)),
                 ) as client:
-                    response = await client.post(
-                        settings.llm_base_url + "/chat/completions", json=body,
+                    async with client.stream(
+                        "POST", settings.llm_base_url + "/chat/completions", json=body,
                         headers={"Authorization": "Bearer " + settings.llm_api_key.get_secret_value()},
-                    )
+                    ) as response:
+                        if response.is_error:
+                            model_failure(span, "LLM_UPSTREAM_ERROR", stage="upstream_http", attempt=1,
+                                          http_status=response.status_code)
+                            raise AppError(502, "LLM_UPSTREAM_ERROR", "助手模型请求失败，请检查模型配置、网络及工具调用兼容性。")
+                        phase = "response_envelope"
+                        if body["stream"] and response.headers.get("content-type", "").startswith("text/event-stream"):
+                            document, choice = await read_completion_stream(response, deadline, require_tool)
+                            llm_response_fields(span, document, choice, content_settings=content_settings)
+                        else:
+                            await response.aread()
+                            choice = first_completion_choice(response, span, content_settings=content_settings)
                 logger.info("agent_model status=%s duration_ms=%.0f", response.status_code, (time.monotonic() - started) * 1000)
-                if response.is_error:
-                    model_failure(span, "LLM_UPSTREAM_ERROR", stage="upstream_http", attempt=1,
-                                  http_status=response.status_code)
-                    raise AppError(502, "LLM_UPSTREAM_ERROR", "助手模型请求失败，请检查模型配置、网络及工具调用兼容性。")
                 if time.monotonic() >= deadline:
                     model_failure(span, "AGENT_TIMEOUT", stage="deadline", attempt=1)
                     raise AppError(504, "AGENT_TIMEOUT", "助手处理超时，请稍后重试。")
-                phase = "response_envelope"
-                choice = first_completion_choice(response, span, content_settings=content_settings)
                 if choice.get("finish_reason") == "length":
                     model_failure(span, "LLM_OUTPUT_TRUNCATED", stage="response_content", attempt=1)
                     raise AppError(502, "LLM_OUTPUT_TRUNCATED", "助手输出被截断，请缩短问题后重试。")

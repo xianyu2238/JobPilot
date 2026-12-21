@@ -10,6 +10,7 @@ from typing import Callable, TypeVar
 import httpx
 from pydantic import BaseModel, ValidationError
 
+from app.core.agent_stream import EventParser
 from app.core.config import Settings
 from app.core.errors import AppError
 from app.core.telemetry import (
@@ -30,6 +31,45 @@ def first_completion_choice(response: httpx.Response, span, *, content_settings:
     return choice
 
 
+def read_json_stream(response, deadline, on_partial):
+    parser = EventParser()
+    raw, finish, usage, done = "", None, None, False
+    for line in response.iter_lines():
+        if time.monotonic() > deadline:
+            raise AppError(504, "LLM_TIMEOUT", "解析操作超时，请稍后重试。")
+        frame = parser.feed(line)
+        if frame is None:
+            continue
+        _, data = frame
+        if data == "[DONE]":
+            done = True
+            break
+        chunk = json.loads(data)
+        if not isinstance(chunk, dict):
+            raise ValueError("invalid completion chunk")
+        if chunk.get("error"):
+            raise AppError(502, "LLM_UPSTREAM_ERROR", "模型服务流式请求失败，请稍后重试。")
+        usage = chunk.get("usage") or usage
+        if not chunk.get("choices"):
+            continue
+        choice = chunk["choices"][0]
+        if not isinstance(choice, dict):
+            raise ValueError("invalid completion choice")
+        finish = choice.get("finish_reason") or finish
+        delta = choice.get("delta") or {}
+        if not isinstance(delta, dict):
+            raise ValueError("invalid completion delta")
+        text = delta.get("content") or ""
+        if not isinstance(text, str) or len(raw) + len(text) > 200_000:
+            raise ValueError("invalid streamed content")
+        if text:
+            raw += text
+            on_partial(raw)
+    if not done and finish is None:
+        raise ValueError("incomplete model stream")
+    return {"usage": usage}, {"finish_reason": finish, "message": {"content": raw}}
+
+
 class ModelClient:
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None):
         self.settings = settings
@@ -38,7 +78,8 @@ class ModelClient:
     def extract(self, schema: type[T], instructions: str, payload: str, *,
                 images: list[bytes] | None = None, deadline: float | None = None,
                 validate: Callable[[T], None] | None = None, max_tokens: int = 7000,
-                generative: bool = False, sensitive: bool = False) -> T:
+                generative: bool = False, sensitive: bool = False,
+                on_partial: Callable[[str], None] | None = None) -> T:
         settings = self.settings
         model = settings.vision_model if images else settings.llm_model
         if not settings.llm_base_url or not settings.llm_api_key.get_secret_value() or not model:
@@ -64,7 +105,7 @@ class ModelClient:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise AppError(504, "LLM_TIMEOUT", "解析操作超时，请减少页数或稍后重试。")
-            body = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": False}
+            body = {"model": model, "messages": messages, "max_tokens": max_tokens, "stream": on_partial is not None}
             # Qwen hybrid thinking is enabled upstream by default. Extraction
             # does not need a separate reasoning response before the JSON.
             if model.rsplit("/", 1)[-1].casefold().startswith("qwen"):
@@ -77,13 +118,23 @@ class ModelClient:
                 phase, raw = "transport", None
                 try:
                     started = time.monotonic()
+                    if on_partial is not None:
+                        on_partial("")  # Discard previews from a failed generation attempt.
                     logger.info("model_call stage=%s model=%s attempt=%s timeout_s=%.0f",
                                 schema.__name__, model, attempt + 1, min(remaining, settings.llm_timeout_seconds))
                     with httpx.Client(transport=self.transport, proxy=settings.llm_proxy or None,
                                       timeout=httpx.Timeout(min(remaining, settings.llm_timeout_seconds),
                                                             connect=min(10, remaining))) as client:
-                        response = client.post(settings.llm_base_url + "/chat/completions", json=body,
-                                               headers={"Authorization": "Bearer " + settings.llm_api_key.get_secret_value()})
+                        with client.stream("POST", settings.llm_base_url + "/chat/completions", json=body,
+                                           headers={"Authorization": "Bearer " + settings.llm_api_key.get_secret_value()}) as response:
+                            if response.status_code < 400:
+                                phase = "response_envelope"
+                                if on_partial is not None and response.headers.get("content-type", "").startswith("text/event-stream"):
+                                    document, choice = read_json_stream(response, deadline, on_partial)
+                                    llm_response_fields(span, document, choice, content_settings=content_settings)
+                                else:
+                                    response.read()
+                                    choice = first_completion_choice(response, span, content_settings=content_settings)
                     logger.info("model_response stage=%s attempt=%s status=%s duration_s=%.1f",
                                 schema.__name__, attempt + 1, response.status_code, time.monotonic() - started)
                     if response.status_code >= 400:
@@ -96,8 +147,6 @@ class ModelClient:
                     if time.monotonic() > deadline:
                         model_failure(span, "LLM_TIMEOUT", stage="deadline", attempt=attempt + 1)
                         raise AppError(504, "LLM_TIMEOUT", "解析操作超时，请稍后重试。")
-                    phase = "response_envelope"
-                    choice = first_completion_choice(response, span, content_settings=content_settings)
                     if choice.get("finish_reason") == "length":
                         logger.warning("model_output_truncated stage=%s attempt=%s", schema.__name__, attempt + 1)
                         model_failure(span, "LLM_OUTPUT_TRUNCATED", stage="response_content", attempt=attempt + 1)

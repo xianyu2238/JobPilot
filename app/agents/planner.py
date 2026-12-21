@@ -13,6 +13,7 @@ from app.agents.intent import LABELS
 from app.agents.interview_coach_agent import InterviewCoachAgent
 from app.agents.job_search_agent import JobSearchAgent, NUMBER_TEXT, job_arguments, number_value
 from app.agents.results import result_from_message, waiting_for
+from app.core.agent_stream import progress
 from app.core.errors import AppError
 from app.core.telemetry import observe, record_error, set_fields, span_error, state_change, trace_content
 from app.schemas.agent import KnowledgeSource
@@ -168,6 +169,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
             dependencies.append(upstream.output if upstream.output is not None else saved_outputs.get(key))
         job_count_before = len(jobs_context["cards"])
         advice_count_before = advice_count
+        await progress("plan:" + task.id, LABELS[task.intent])
         with observe("agent.plan.step", step_id=task.id, intent=task.intent,
                      tool_name=TOOLS[task.intent]) as observation:
             trace_content(observation, input_data={"task": task, "dependencies": dependencies})
@@ -180,6 +182,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
             if result.advice is not None:
                 advice_count += 1
             status = result.progress["status"]
+            await progress("plan:" + task.id, LABELS[task.intent], status)
             set_fields(observation, step_status=status)
             prior = saved_steps.get(task.id, {})
             state_change("plan_step", step_id=task.id, intent=task.intent,
@@ -297,6 +300,7 @@ async def execute_plan(tasks, body, store, revision, boss_service, analysis_mode
                 tool_step["boss_query"] = args
         return StepResult(public_step(task, status, summary), tool_step, output, advice, sources, new_job_search)
 
+    await progress("plan", "任务计划已制定", "completed")
     async with asyncio.TaskGroup() as group:
         for task in tasks:
             scheduled[task.id] = group.create_task(dispatch(task))

@@ -3,6 +3,8 @@
 import json
 import re
 
+from pydantic import ValidationError
+
 from app.core.errors import AppError
 from app.core.llm import ModelClient
 from app.core.telemetry import corrected, deviation, record_error, state_change
@@ -29,6 +31,50 @@ LEARNING_INSTRUCTIONS = """生成学习计划，最多 5 条，按岗位相关�
 """
 
 
+def completed_advice_items(raw, fields):
+    """Yield closed array elements from a possibly incomplete root JSON object."""
+    raw = re.sub(r"^```(?:json)?\s*", "", raw.lstrip())
+    if not raw.startswith("{"):
+        return
+    decoder = json.JSONDecoder()
+    whitespace = re.compile(r"[ \t\r\n]*")
+
+    def skip(position):
+        return whitespace.match(raw, position).end()
+
+    position = skip(1)
+    try:
+        while raw[position:position + 1] == '"':
+            field, position = decoder.raw_decode(raw, position)
+            position = skip(position)
+            if raw[position:position + 1] != ":":
+                return
+            position = skip(position + 1)
+            if field in fields and raw[position:position + 1] == "[":
+                position = skip(position + 1)
+                index = 0
+                while raw[position:position + 1] != "]":
+                    item, position = decoder.raw_decode(raw, position)
+                    yield field, index, item
+                    index += 1
+                    position = skip(position)
+                    if raw[position:position + 1] != ",":
+                        break
+                    position = skip(position + 1)
+                if raw[position:position + 1] != "]":
+                    return
+                position += 1
+            else:
+                _, position = decoder.raw_decode(raw, position)
+            position = skip(position)
+            if raw[position:position + 1] != ",":
+                return
+            position = skip(position + 1)
+    except json.JSONDecodeError:
+        # The next chunk may complete the current key, value or array element.
+        return
+
+
 def jd_references(text):
     references = {}
     for fragment in re.split(r"\n+|(?<=[。！？；;])|(?<=[.!?])\s+", text):
@@ -45,7 +91,7 @@ class MatchService:
 
     def analyze(self, resume_id: str, jd_text: str, resume_revision: int | None = None, *, deadline: float | None = None,
                 general_role: bool = False, target_basis=None, target_label=None, source_url=None,
-                advice_kind: AdviceKind = "both") -> MatchResponse:
+                advice_kind: AdviceKind = "both", on_advice=None, check_active=None) -> MatchResponse:
         text = normalize_text(jd_text)
         if not text or len(text) > 15000:
             raise AppError(422, "INPUT_INVALID", "请粘贴非空且不超过 15000 字符的岗位描述。")
@@ -80,6 +126,9 @@ class MatchService:
             for field in ("education", "experiences", "projects", "skills")
         }
 
+        options = {}
+        if on_advice is not None:
+            options["on_partial"] = self._preview_advice(schema, resume, jd_sources, sources, on_advice, check_active)
         draft = self.model.extract(
             schema, instructions,
             hide_contacts(json.dumps({
@@ -88,7 +137,7 @@ class MatchService:
                 "resume": resume_data,
                 "resume_warnings": resume.warnings,
                 "sources": [{"id": key, "page": value.page, "text": value.quote} for key, value in sources.items()],
-            }, ensure_ascii=False)), max_tokens=4500, deadline=deadline,
+            }, ensure_ascii=False)), max_tokens=4500, deadline=deadline, **options,
         )
         edits, learning, rejected = self._check_references(draft, jd_sources, sources)
         overview, warnings = draft.overview, draft.warnings
@@ -113,11 +162,50 @@ class MatchService:
         )
         if self.store.get(resume_id, "resume").response.revision != resume.revision:
             raise AppError(409, "RESUME_VERSION_CONFLICT", "个人信息在分析期间已更新，请重新分析。")
+        if check_active is not None:
+            check_active()
         if hasattr(self.store, "record_analysis"):
             result.analysis_id = self.store.record_analysis(resume_id, resume.revision, text,
                 {**result.model_dump(mode="json"), "advice_kind": advice_kind}, self.model.settings.llm_model,
                 target_basis or ("role" if general_role else "jd"), target_label or text[:100], source_url)
         return result
+
+    def _preview_advice(self, schema, resume, jd_sources, sources, on_advice, check_active):
+        schemas = {"resume_suggestions": ResumeAdviceDraft, "learning_suggestions": LearningPlanDraft}
+        properties = schema.model_json_schema()["properties"]
+        fields = {field: properties[field]["maxItems"] for field in schemas if field in properties}
+        counts = dict.fromkeys(fields, 0)
+        edits, learning = [], []
+
+        def on_partial(raw):
+            if check_active is not None:
+                check_active()
+            if not raw:
+                if edits or learning:
+                    edits.clear()
+                    learning.clear()
+                    on_advice(edits, learning)
+                counts.update(dict.fromkeys(fields, 0))
+                return
+            for field, index, item in completed_advice_items(raw, fields):
+                if index < counts[field] or index >= fields[field]:
+                    continue
+                counts[field] = index + 1
+                try:
+                    draft = schemas[field].model_validate({"overview": "建议生成中", field: [item]})
+                except ValidationError:
+                    # The full document validation will reject an invalid item and retry.
+                    continue
+                new_edits, new_learning, _ = self._check_references(draft, jd_sources, sources)
+                if not new_edits and not new_learning:
+                    continue
+                if self.store.get(resume.resume_id, "resume").response.revision != resume.revision:
+                    raise AppError(409, "RESUME_VERSION_CONFLICT", "个人信息在分析期间已更新，请重新分析。")
+                edits.extend(new_edits)
+                learning.extend(new_learning)
+                on_advice(edits, learning)
+
+        return on_partial
 
     @staticmethod
     def _check_references(draft, jd_sources: dict[str, str], sources: dict[str, Evidence]):

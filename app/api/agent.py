@@ -1,11 +1,17 @@
 """Natural-language assistant and temporary session cleanup."""
 
 import asyncio
+from contextlib import nullcontext
+from functools import partial
+import logging
 import time
 
+import anyio
 from fastapi import APIRouter, Request, Response
+from fastapi.responses import StreamingResponse
 from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field
+from sqlalchemy.exc import SQLAlchemyError
 from starlette.concurrency import run_in_threadpool
 
 from app.agents.graph import PROFILE_TOOLS, chat
@@ -15,8 +21,12 @@ from app.agents.plan_checkpoint import clarification, continue_after_search, pen
 from app.agents.tools import require_resume
 from app.schemas.agent import AgentInput, AgentResponse
 from app.api.context import boss_jobs, store, sessions
+from app.core.agent_stream import emit, encode_event, progress, stream_events, wants_agent_stream
 from app.core.errors import AppError
-from app.core.telemetry import finish_agent, record_receipt, trace_content, trace_fields, trace_reference
+from app.core.telemetry import (
+    finish_agent, make_receipt, record_error, record_final_result, record_receipt, set_fields,
+    trace_content, trace_fields, trace_http_error, trace_reference, trace_request,
+)
 from app.schemas.jobs import BossSearchInput
 
 router = APIRouter(prefix="/api/agent", tags=["agent"])
@@ -35,8 +45,15 @@ def trace_receipt(body: TraceReceipt, request: Request):
     return Response(status_code=204)
 
 
-@router.post("/chat", response_model=AgentResponse)
+@router.post("/chat", response_model=AgentResponse, responses={200: {"content": {"text/event-stream": {}}}})
 async def agent_chat(body: AgentInput, request: Request):
+    if wants_agent_stream(request):
+        return AgentStreamResponse(chat_events(request, partial(run_chat, body, request), "agent.chat"), media_type="text/event-stream",
+                                   headers={"X-Accel-Buffering": "no"})
+    return await run_chat(body, request)
+
+
+async def run_chat(body, request):
     app = request.app.state
     trace_content(input_data=body.model_dump(mode="json", exclude_none=True))
     repository = store(request)
@@ -50,6 +67,80 @@ async def agent_chat(body: AgentInput, request: Request):
     )
     trace_content(output_data=result.model_dump(mode="json", exclude_none=True))
     return result
+
+
+class AgentStreamResponse(StreamingResponse):
+    async def stream_response(self, send):
+        try:
+            await super().stream_response(send)
+        finally:
+            # A disconnect can happen while sending a frame, with the iterator suspended.
+            with anyio.CancelScope(shield=True):
+                await self.body_iterator.aclose()
+
+
+async def chat_events(request, run, trace_name):
+    queue = asyncio.Queue(maxsize=64)
+    app = request.app.state
+    request_id = request.state.request_id
+    user = getattr(request.state, "user", None)
+    cancel_scope = anyio.CancelScope()
+
+    async def produce():
+        trace = (trace_request(app.trace_tracer, app.settings, trace_name, request_id)
+                 if app.trace_tracer else nullcontext())
+        with cancel_scope, stream_events(queue), trace as root:
+            status = 200
+            try:
+                await progress("prepare", "准备对话上下文")
+                result = await run()
+                event, data = "done", {"result": result.model_dump(mode="json")}
+            except asyncio.CancelledError:
+                trace_http_error("AGENT_CANCELLED")
+                record_final_result(499)
+                raise
+            except Exception as exc:
+                if isinstance(exc, AppError):
+                    status, code, message = exc.status, exc.code, exc.message
+                elif isinstance(exc, SQLAlchemyError):
+                    status, code, message = 503, "DATABASE_UNAVAILABLE", "数据库暂不可用，请检查服务与迁移状态。"
+                else:
+                    status, code, message = 500, "INTERNAL_ERROR", "服务处理失败，请使用请求编号排查或稍后重试。"
+                    record_error(code, stage="request", exception=exc, unexpected=True)
+                    logging.getLogger("jobpilot").error("stream_failed request_id=%s", request_id)
+                trace_http_error(code)
+                event, data = "error", {"code": code, "message": message, "request_id": request_id,
+                                        **trace_reference()}
+            if root is not None:
+                set_fields(root, http_status=200)
+                receipt = make_receipt(app.settings, user.id if user else None, root, trace_name)
+                if receipt:
+                    data["receipt"] = receipt
+            record_final_result(status)
+            await emit(event, **data)
+
+    worker = asyncio.create_task(produce())
+    terminal = False
+    try:
+        while True:
+            try:
+                event, data = await asyncio.wait_for(queue.get(), timeout=15)
+            except TimeoutError:
+                if worker.done():
+                    yield encode_event("error", {"code": "INTERNAL_ERROR", "message": "流式回答意外中断，请重试。",
+                                                 "request_id": request_id})
+                    break
+                yield ": heartbeat\n\n"
+                continue
+            terminal = event in {"done", "error"}
+            yield encode_event(event, data)
+            if terminal:
+                break
+    finally:
+        if not terminal:
+            cancel_scope.cancel()
+        with anyio.CancelScope(shield=True):
+            await worker
 
 
 def continuation_response(session_id, answer, metadata):
@@ -66,12 +157,22 @@ def continuation_response(session_id, answer, metadata):
     return response
 
 
-@router.post("/sessions/{session_id}/boss/resume", response_model=AgentResponse)
+@router.post("/sessions/{session_id}/boss/resume", response_model=AgentResponse,
+             responses={200: {"content": {"text/event-stream": {}}}})
 async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
+    if wants_agent_stream(request):
+        run = partial(run_boss_resume, session_id, body, request)
+        return AgentStreamResponse(chat_events(request, run, "boss.resume"), media_type="text/event-stream",
+                                   headers={"X-Accel-Buffering": "no"})
+    return await run_boss_resume(session_id, body, request)
+
+
+async def run_boss_resume(session_id, body, request):
     repository = sessions(request)
     _, history, _ = await run_in_threadpool(repository.begin, session_id, None)
     committed = None
     try:
+        await progress("prepare", "对话上下文已准备", "completed")
         recent = (await run_in_threadpool(repository.latest_assistant, session_id)
                   if hasattr(repository, "latest_assistant") else history[-1] if history else None)
         metadata = recent.additional_kwargs if isinstance(recent, AIMessage) else {}
@@ -92,8 +193,10 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
         started = time.monotonic()
         deadline = started + app.settings.agent_timeout_seconds
         async with asyncio.timeout(app.settings.agent_timeout_seconds):
+            await progress("boss", "继续查询岗位")
             agent_result = await JobSearchAgent.search(boss_jobs(request), body)
             result = require_result_data(agent_result)
+            await progress("boss", "岗位查询完成", "completed")
         cards = [job.model_dump(mode="json") for job in result.jobs]
         answer = f"已取得 {len(cards)} 条符合条件的 BOSS 岗位。" if cards else "这次没有找到符合原条件的 BOSS 岗位。"
         steps = [public_tool_step(agent_result, summary=" ".join(result.warnings) or answer)]
@@ -122,6 +225,7 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
             )
             if recovered["resume_backed"]:
                 await run_in_threadpool(require_resume, owner_store, checkpoint["resume_id"], checkpoint["resume_revision"])
+        await progress("save", "校验结果并保存对话")
         response = continuation_response(session_id, answer, recovered)
         if cards and hasattr(owner_store, "save_cards"):
             await run_in_threadpool(owner_store.save_cards, cards)
@@ -130,7 +234,8 @@ async def resume_boss(session_id: str, body: BossSearchInput, request: Request):
     except TimeoutError:
         raise AppError(504, "AGENT_TIMEOUT", "恢复计划超时，请稍后重试。") from None
     finally:
-        await run_in_threadpool(repository.finish, session_id, None, committed, new_messages=1)
+        with anyio.CancelScope(shield=True):
+            await run_in_threadpool(repository.finish, session_id, None, committed, new_messages=1)
 
 
 @router.delete("/sessions/{session_id}", status_code=204)
